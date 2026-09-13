@@ -171,6 +171,23 @@ impl SysSignal {
             points,
         }
     }
+
+    /// The same observation, reported but not scored.
+    ///
+    /// The recipe analyzers were calibrated on *untrusted* install code — an AUR
+    /// PKGBUILD, a sideloaded `.deb`. A URL in one of those is worth a look; the
+    /// identical URL in a distribution's own maintainer script is how the
+    /// distribution works. Inside an image no package can be shown to be
+    /// third-party, so the finding is kept visible and its risk points are
+    /// dropped: scoring a premise that could not be checked would make every
+    /// stock base image look compromised, and a score everybody learns to ignore
+    /// protects nobody.
+    pub(super) fn unscored(mut self) -> Self {
+        self.severity = Severity::Info;
+        self.points = 0;
+        self.label = format!("{} [unattributed source]", self.label);
+        self
+    }
 }
 
 /// One configured source repo, generic across backends (a Homebrew tap, a
@@ -249,6 +266,59 @@ pub fn inventory(manager: &str, opts: Opts) -> Result<Inventory> {
         "posture" => posture::posture_inventory(opts),
         "network" => network::network_inventory(opts),
         other => anyhow::bail!("no inventory backend for '{other}'"),
+    }
+}
+
+/// Which OS package database an extracted filesystem root carries, if any.
+///
+/// Detection is by the database's own path, not by `/etc/os-release`: a release
+/// file is a claim about identity, the package database is the thing actually
+/// being read. Returns the [`inventory_at`] backend name.
+pub fn root_manager(root: &std::path::Path) -> Option<&'static str> {
+    if root.join("lib/apk/db/installed").is_file() {
+        return Some("apk");
+    }
+    // A normal system keeps one `status` file; an image built without dpkg keeps
+    // one stanza per package in `status.d/`. Both are a dpkg database.
+    if root.join("var/lib/dpkg/status").is_file() || root.join("var/lib/dpkg/status.d").is_dir() {
+        return Some("apt");
+    }
+    // Probed rather than assumed: the directory alone is not the database, and
+    // which directory holds it differs between rpm distributions.
+    if dnf::rpm_dbpath(root).is_some() {
+        return Some("dnf");
+    }
+    None
+}
+
+/// Read an inventory from an alternate filesystem root — an extracted container
+/// image rather than this machine.
+///
+/// Only the backends already made root-relative can answer. The rest fail
+/// loudly, and the caller turns that into a diagnostic: an image whose packages
+/// were never read must say so, because "no OS findings" and "the OS layer was
+/// not examined" are not the same result.
+pub fn inventory_at(manager: &str, root: &std::path::Path, opts: Opts) -> Result<Inventory> {
+    match manager {
+        "apk" => apk::apk_inventory_at(root, opts),
+        "apt" => apt::apt_inventory_at(root, opts),
+        "dnf" => dnf::dnf_inventory_at(root, opts),
+        other => anyhow::bail!(
+            "the {other} backend cannot yet read an alternate root — its packages were not examined"
+        ),
+    }
+}
+
+/// `package name → the file paths it installed`, under an alternate root.
+///
+/// Only the backends whose database records file manifests can answer; the rest
+/// return an empty map, and the caller simply attributes nothing rather than
+/// attributing wrongly.
+pub fn file_index_at(manager: &str, root: &std::path::Path) -> HashMap<String, Vec<String>> {
+    match manager {
+        "apt" => apt::apt_file_index_at(root),
+        "dnf" => dnf::rpm_file_index(root),
+        _ => HashMap::new(),
     }
 }
 

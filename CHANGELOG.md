@@ -5,10 +5,207 @@ All notable changes to postmortem are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.4.0]
 
 ### Added
 
+- **`--image <ref>` on `scan`, `tree`, `audit` and `sbom`.** A container image is
+  now a target the way a directory is. `docker create` + `docker export` flattens
+  it into a temporary directory that is deleted when the command ends, and
+  **nothing inside the image is ever executed** — the point is to read an
+  artifact whose code you do not yet trust. Both of its layers land in one graph:
+  every application found inside it, and the OS package database underneath them,
+  so `risk:dep`, the gate, the SBOM and `--vulns` see the whole artifact instead
+  of half of it. The application layer is the existing detection and parsers with
+  a different root; the only new reading is the OS one.
+- **The apk backend reads an alternate root.** It is the first of the OS backends
+  to stop assuming the machine it runs on, which is what lets an Alpine-based
+  image be inventoried from a macOS laptop with no apk installed. Verified
+  against `apk info` inside the container: same 15 packages, no additions, no
+  omissions. Debian and rpm images are detected and reported as *not examined*
+  rather than silently contributing nothing.
+- **Debian, Ubuntu and the rpm distributions read from an image too.** dpkg's
+  database is text, so it is now *parsed* rather than queried through
+  `dpkg-query` / `apt-mark` / `dpkg-divert`: those tools only ever describe the
+  machine they run on, and reading the files they read is what lets a Debian
+  image be inventoried from a macOS laptop that has never seen dpkg. rpm's
+  database is a binary store, so it is read with `rpm --root`, which does need an
+  `rpm` binary present — and says so plainly when there is none. Checked against
+  each distribution's own tool on a stock base image: **identical package sets,
+  no additions and no omissions**, on Debian 12 (88), Ubuntu 24.04 (92),
+  AlmaLinux 9 (101), Rocky 9 (147) and Fedora 41 (124).
+- **Where the rpm database lives is probed, not assumed.** `_dbpath` is a
+  property of the rpm *doing the reading*: Fedora moved its database to
+  `/usr/lib/sysimage/rpm` while RHEL 9 and its rebuilds keep `/var/lib/rpm`.
+  Reading an AlmaLinux image from a Fedora machine with the default therefore
+  found an empty directory and reported **zero packages** — a silent, confident,
+  wrong answer, and the worst failure a scanner has.
+- **podman and nerdctl join docker** as image acquisition runtimes; whichever is
+  on `PATH` is used. podman matters because it is the default on Fedora and RHEL,
+  where Docker is often absent entirely. Apple's `container` is deliberately not
+  supported: its `export` materialises a root filesystem only once the container
+  has been *started*, and starting an image is precisely what a tool built to
+  read untrusted artifacts must never do.
+- **Dockerfiles are analyzed by `scan`.** A Dockerfile is the same object the
+  `system` backends already read for Homebrew formulae, PKGBUILDs and maintainer
+  scripts — a build recipe whose every instruction runs as root — except that it
+  is the one recipe nearly every project keeps in its own repository, where a
+  lockfile scanner never looks. Flagged: a base pinned by tag rather than digest,
+  a remote script piped to a shell, `ADD` from a URL, a credential in `ENV`/`ARG`,
+  verification switched off, and no `USER` instruction. A `FROM` naming an earlier
+  stage of the same file is not an unpinned base, and a valueless `ARG NPM_TOKEN`
+  bakes nothing in; neither is flagged.
+- **`tree --image <ref> --layers` stacks the image itself and attributes every
+  package to the build step that introduced it.** Acquisition goes through `save`
+  rather than `export`, so no container is created at all, and each layer carries
+  the instruction from the image's own build history. The result is a report that
+  names the line to change: not "this image contains a vulnerable curl" but
+  "curl entered at `RUN apt-get install -y --no-install-recommends curl`". It
+  costs roughly twice the image's size in scratch space, which is why it is
+  opt-in. Whiteouts are applied in order, so a file the author deliberately
+  deleted in a later layer stays deleted — verified end to end against the
+  runtime's own flattening: identical package sets on Alpine, Debian, Ubuntu and
+  a purpose-built three-layer image.
+- **Credentials an image deleted but still ships are found.** A layer does not
+  delete anything: it records that a path should be hidden, and the file goes on
+  living in the layer below, in a blob that ships with the image. So the usual fix
+  for a leaked build secret — `RUN npm ci && rm /root/.npmrc` — removes nothing.
+  The flattened filesystem is clean, every scanner that looks only at the
+  flattened filesystem says so, and anyone who can pull the image reads the token
+  back out with `tar`. `--layers` on `scan` and `audit` reports it as critical,
+  naming both the build step that added the file and the one that hid it.
+  Replacing a file counts too, since a sanitised config copied over a real one
+  hides just as little.
+
+  Two filters keep it quiet: the path has to look like somewhere credentials live,
+  and the **content** has to look like a credential. On a purpose-built image
+  carrying four deleted files, the `.npmrc` with a real token and the SSH private
+  key are reported; the `.pem` holding a public certificate and the `.env` holding
+  only `APP_ENV=prod` are not. On stock `debian`, `ubuntu` and `node:20-alpine`,
+  nothing is reported at all. Without `--layers` the check cannot run, and the
+  report says so rather than looking clean of a class of finding nobody looked for.
+- **`--layers` works on `scan` and `audit`**, not only on `tree`.
+- **The image's own configuration is analyzed.** A Dockerfile is only available
+  to whoever holds the repository; the config is available to anyone who can pull
+  the image, and it is what actually ships. `scan --image` and `audit --image` now
+  report a credential set in `Env` or `Labels` (critical — in a pushed image that
+  is a leaked secret readable by everyone with pull access, and deleting the file
+  later does not take it back out of the config), a start command that fetches a
+  remote script and pipes it to a shell (high — it runs on every start of every
+  container from the image), and a main process running as root (low). The rules
+  are shared with the Dockerfile analyzer rather than restated, so a recipe and
+  the artifact it built cannot be judged by different standards. On stock
+  `alpine`, `debian`, `node:20-alpine` and `distroless`, the only finding is the
+  root one, which is true of all four.
+- **Credential-name matching now works per segment rather than by substring.**
+  `contains("auth")` fired on `AUTHOR_NAME`, and a check that cries wolf on an
+  author's name is a check people switch off.
+- **Distroless images are inventoried.** They keep one dpkg stanza per package
+  in `var/lib/dpkg/status.d/` and have no `status` file at all, so postmortem
+  reported the images people pick *for* their small attack surface as containing
+  no packages whatsoever. Both layouts are read now; `gcr.io/distroless/base-debian12`
+  comes back with its 7 packages, matching its stanzas exactly.
+- **`diff` compares two container images.** An `image://<ref>` on either side
+  compares built artifacts instead of source trees, which is the review a lockfile
+  diff cannot give you: the OS layer moves underneath the application, and that is
+  where compromises land. A source tree on one side and an image on the other
+  works too, and answers what the build added on top of what the project declares.
+- **Vulnerability intelligence spans both layers of an image.** Lockfiles go
+  through the mlab SBOM scan, OS packages through the OSV route `system --vulns`
+  already used, and the OS release is read from the **image's** `etc/os-release`.
+  A release cannot fall through to the scanning machine's: matching an Alpine
+  image against the host's Debian advisories would be confidently wrong, so an
+  image with no release file reports that it could not be matched.
+
+### Changed
+
+- **The tree hid packages nothing depends on.** Roots were the direct
+  dependencies, falling back to parent-less nodes only when *nothing* was marked
+  direct. A package that was neither declared direct nor reachable from one
+  rendered nowhere at all, while still being counted, scanned and exported — the
+  tree quietly understated what was installed. Roots are now the direct
+  dependencies *and* anything nothing else depends on. Real data produces this:
+  Alpine's `ssl_client` has no reverse dependency in the apk database, and a
+  package sitting in an image with no manifest naming it has no parent either.
+- **A signal whose premise could not be checked is reported but not scored.**
+  Inside an image no package can be shown to come from a third party, so install
+  scripts and rpm scriptlets are still statically analyzed — reading an untrusted
+  artifact and looking at none of the code it runs would be worse — but their
+  findings arrive at `Info` with no risk points and an `[unattributed source]`
+  tag. Those analyzers were calibrated on untrusted install code, and a URL in a
+  distribution's own maintainer script is how the distribution works: scoring
+  them took a stock `debian:12` to 60/100. It now scores 20.
+- **`dpkg-query` counted packages that are not installed.** A package removed but
+  not purged keeps a `deinstall ok config-files` stanza, and it was entering the
+  graph — and the vulnerability scan — despite shipping no code. Only packages in
+  state `installed` are now reported.
+- **Diagnostics gained an `info` kind**, for facts about how a scan was obtained
+  rather than holes in it. The platform a multi-arch reference resolved to is one
+  — worth carrying into `--json`, but not something that should drag an `audit`
+  verdict down the way an unparsed lockfile does.
+- **`postmortem.conf` and the `[gate]` policy are read from the working directory
+  when the target is an image**, never from inside it. A configuration file
+  shipped in someone else's image must not be able to suppress findings about
+  that image.
+
+### Fixed
+
+- **`--image` failed outright on an image that declares no command.** Acquisition
+  goes through `create`, and `create` refuses an image with neither `Cmd` nor
+  `Entrypoint` — which is exactly what a distroless or scratch-derived base looks
+  like. A placeholder argv is passed now; nothing is ever started, so it is never
+  resolved or run.
+- **The Linux release binaries would not start on Debian 12 or Ubuntu 22.04.**
+  They were linked on `ubuntu-latest` — 24.04, glibc 2.39 — and a glibc binary
+  never runs against a glibc older than the one it was built with. The two GNU
+  targets are pinned to 22.04, which lowers the floor to glibc 2.35.
+
+## [2.3.1] - 2026-08-27
+
+### Added
+
+- **Webhook authentication.** `--webhook` could only reach a collector that
+  accepted anonymous requests. It now carries a credential: `bearer`, `basic`,
+  or an arbitrary header name — `X-API-Key`, and whatever else a collector
+  expects. The credential is **never a command-line argument**: `ps` shows it to
+  every user on the machine, shells record it, and CI prints the command it ran.
+  It comes from the environment or from `config.yml`, like the registry tokens.
+  A scheme configured with no credential behind it is an error rather than a
+  silent anonymous POST, and the credential is applied after the configured
+  `headers`, so a stray entry there cannot quietly replace it with something
+  weaker.
+- **Windows binaries, a Scoop bucket, and a signed apt repository.** Releases
+  publish Windows zips alongside the macOS and Linux tarballs, `scoop bucket add
+  postmortem` installs them, and Debian and Ubuntu install from `apt.mlab.sh`.
+  The repository is signed and the key fingerprint is published in the README,
+  so it can be checked before the repository is trusted.
+
+### Changed
+
+- **A credential over plain HTTP is refused outright**, not warned about.
+  Sending the report itself in clear text is a trade-off a deployment may
+  accept; handing a bearer token to everything on the path is not one, and no
+  scan is worth it. A collector on the loopback address stays exempt.
+- The UTF-16LE base64 encoder the Windows backend uses to drive PowerShell moved
+  into `encoding`, where basic authentication shares it rather than growing a
+  second copy.
+
+## [2.3.0] - 2026-08-26
+
+### Added
+
+- **`system` runs on Windows.** A Windows machine has no single package
+  manager, so the backend reads every layer and merges them into one inventory:
+  WinGet, MSIX/AppX, Chocolatey, Scoop, and everything Add/Remove Programs
+  records — including the software no manager claims. On top of the inventory it
+  reads what the machine actually *runs*: auto-start entries, scheduled tasks,
+  services and drivers, image hijacks and BITS jobs, and the privilege posture
+  (UAC, LSA, `PATH` and ACL weaknesses, Defender policy, firmware) — with
+  network posture, meaning the hosts file, proxies, DNS and root CAs, under
+  `--deep`. Every binary is checked against its Authenticode signature,
+  calibrated around the fact that Microsoft ships `Developer`-signed packages of
+  its own. All of it shells out to tools already present on the machine; no
+  Windows-specific crate is pulled in.
 - **Provenance signals beyond npm.** The release-history comparison behind
   `dormant-release`, `new-publisher`, `provenance-removed`, `fresh-release` and
   `newborn-package` was npm-only. crates.io and PyPI publish a history too, and
@@ -205,6 +402,8 @@ explicitly instead of reporting a clean result.
 
 - Initial 2.x release.
 
+[2.3.1]: https://github.com/mlab-sh/postmortem/releases/tag/v2.3.1
+[2.3.0]: https://github.com/mlab-sh/postmortem/releases/tag/v2.3.0
 [2.2.0]: https://github.com/mlab-sh/postmortem/releases/tag/v2.2.0
 [2.1.2]: https://github.com/mlab-sh/postmortem/releases/tag/v2.1.2
 [2.1.1]: https://github.com/mlab-sh/postmortem/releases/tag/v2.1.1
