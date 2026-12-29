@@ -29,7 +29,9 @@
 //! publisher, scripts, repository and attestation together. The other registries
 //! publish a current view, not a history, so there is nothing to lay out.
 
-use owo_colors::OwoColorize;
+use crate::color::Paint;
+
+use crate::resolve::{NpmPackument, NpmVersion};
 
 /// One thing that changed at a release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub enum Event {
         days: i64,
     },
     Deprecated,
+    /// Listed in `time` but its manifest is gone: the version was unpublished.
+    Unpublished,
 }
 
 impl Event {
@@ -71,6 +75,7 @@ impl Event {
                 | Event::InstallScriptAdded
                 | Event::RepoChanged { .. }
                 | Event::ProvenanceRemoved
+                | Event::Unpublished
         )
     }
 
@@ -85,6 +90,7 @@ impl Event {
             Event::ProvenanceRemoved => "provenance attestation removed".into(),
             Event::Dormancy { days } => format!("released after {days}d of silence"),
             Event::Deprecated => "deprecated".into(),
+            Event::Unpublished => "unpublished".into(),
         }
     }
 
@@ -100,6 +106,7 @@ impl Event {
             Event::ProvenanceRemoved => "provenance_removed",
             Event::Dormancy { .. } => "dormancy",
             Event::Deprecated => "deprecated",
+            Event::Unpublished => "unpublished",
         }
     }
 }
@@ -158,11 +165,8 @@ const DORMANT_DAYS: i64 = 365;
 ///
 /// `installed` marks one version as the project's. Pure and offline — the
 /// caller fetches the document.
-pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) -> Timeline {
-    let (Some(times), Some(versions)) = (
-        doc.get("time").and_then(|t| t.as_object()),
-        doc.get("versions").and_then(|v| v.as_object()),
-    ) else {
+pub fn build(doc: &NpmPackument, package: &str, installed: Option<&str>) -> Timeline {
+    let (Some(times), Some(versions)) = (&doc.time, &doc.versions) else {
         return Timeline {
             package: package.into(),
             ..Default::default()
@@ -179,14 +183,21 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
     ordered.sort_by_key(|(_, t)| *t);
 
     let mut releases: Vec<Release> = Vec::new();
-    let mut prev: Option<&serde_json::Value> = None;
+    let mut prev: Option<&NpmVersion> = None;
     let mut prev_ts: Option<i64> = None;
 
     for (version, ts) in ordered {
         let Some(manifest) = versions.get(version) else {
-            // A `time` entry with no manifest is an unpublished version. It is
-            // still a real event in the package's history, but there is nothing
-            // to compare, so it is skipped rather than guessed at.
+            // A `time` entry with no manifest is an unpublished version: a real
+            // event in the history, kept as such. There is nothing to compare,
+            // so the next release is still compared with the last published one.
+            releases.push(Release {
+                version: version.to_string(),
+                published: ts,
+                publisher: None,
+                events: vec![Event::Unpublished],
+                installed: installed == Some(version),
+            });
             continue;
         };
         let mut events = Vec::new();
@@ -194,7 +205,7 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
         match prev {
             None => events.push(Event::FirstRelease),
             Some(p) => {
-                let (was, now) = (publisher(p), publisher(manifest));
+                let (was, now) = (p.publisher(), manifest.publisher());
                 if let (Some(a), Some(b)) = (was, now)
                     && a != b
                 {
@@ -203,17 +214,17 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
                         to: b.into(),
                     });
                 }
-                match (has_install_hook(p), has_install_hook(manifest)) {
+                match (p.has_install_hook(), manifest.has_install_hook()) {
                     (false, true) => events.push(Event::InstallScriptAdded),
                     (true, false) => events.push(Event::InstallScriptRemoved),
                     _ => {}
                 }
-                match (has_provenance(p), has_provenance(manifest)) {
+                match (p.has_provenance(), manifest.has_provenance()) {
                     (false, true) => events.push(Event::ProvenanceAdded),
                     (true, false) => events.push(Event::ProvenanceRemoved),
                     _ => {}
                 }
-                if let (Some(a), Some(b)) = (repo_url(p), repo_url(manifest))
+                if let (Some(a), Some(b)) = (p.repo_url(), manifest.repo_url())
                     && !same_repo(&a, &b)
                 {
                     events.push(Event::RepoChanged { from: a, to: b });
@@ -226,14 +237,14 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
                 }
             }
         }
-        if manifest.get("deprecated").is_some() {
+        if manifest.deprecated {
             events.push(Event::Deprecated);
         }
 
         releases.push(Release {
             version: version.to_string(),
             published: ts,
-            publisher: publisher(manifest).map(str::to_string),
+            publisher: manifest.publisher().map(str::to_string),
             events,
             installed: installed == Some(version),
         });
@@ -246,7 +257,11 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
         .filter(|r| r.events.is_empty() && !r.installed)
         .count();
     let installed_missing = installed
-        .filter(|v| !releases.iter().any(|r| r.version == *v))
+        .filter(|v| {
+            !releases
+                .iter()
+                .any(|r| r.version == *v && !r.events.contains(&Event::Unpublished))
+        })
         .map(str::to_string);
     Timeline {
         package: package.into(),
@@ -257,42 +272,7 @@ pub fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) ->
 }
 
 fn parse_ts(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.timestamp())
-}
-
-fn publisher(manifest: &serde_json::Value) -> Option<&str> {
-    manifest
-        .get("_npmUser")
-        .and_then(|u| u.get("name"))
-        .and_then(|n| n.as_str())
-}
-
-fn has_provenance(manifest: &serde_json::Value) -> bool {
-    manifest
-        .get("dist")
-        .and_then(|d| d.get("attestations"))
-        .is_some()
-}
-
-/// Does a version manifest declare an install lifecycle script?
-///
-/// [`crate::lifecycle::ALWAYS`] and not the longer list: a packument version is
-/// a registry artifact by definition, and a registry tarball's `prepare` ran on
-/// the publisher's machine before packing, never on an installing one.
-fn has_install_hook(manifest: &serde_json::Value) -> bool {
-    manifest
-        .get("scripts")
-        .and_then(|s| s.as_object())
-        .is_some_and(|s| crate::lifecycle::ALWAYS.iter().any(|k| s.contains_key(*k)))
-}
-
-fn repo_url(manifest: &serde_json::Value) -> Option<String> {
-    let r = manifest.get("repository")?;
-    r.as_str()
-        .map(str::to_string)
-        .or_else(|| r.get("url").and_then(|u| u.as_str()).map(str::to_string))
+    s.parse::<jiff::Timestamp>().ok().map(|d| d.as_second())
 }
 
 /// Do two repository URLs point at the same place?
@@ -444,15 +424,15 @@ fn summary(t: &Timeline, notable: usize) -> String {
         );
     }
     format!(
-        "{}: {notable} release(s) changed who or how it publishes",
+        "{}: {notable} release(s) changed who or how it publishes, or were unpublished",
         t.package
     )
 }
 
 fn fmt_date(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "?".into())
+    jiff::Timestamp::from_second(ts)
+        .map(|d| d.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| "?".into())
 }
 
 /// The `timeline --json` document.
@@ -488,6 +468,12 @@ pub fn to_json(t: &Timeline) -> serde_json::Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// [`super::build`] over a JSON fixture, parsed the way the fetch parses.
+    fn build(doc: &serde_json::Value, package: &str, installed: Option<&str>) -> Timeline {
+        let doc: NpmPackument = serde_json::from_value(doc.clone()).expect("a packument");
+        super::build(&doc, package, installed)
+    }
 
     /// A packument from `(version, date, publisher, has_hook, repo)` rows.
     fn packument(rows: &[(&str, &str, &str, bool, &str)]) -> serde_json::Value {
@@ -692,13 +678,20 @@ mod tests {
     }
 
     #[test]
-    fn a_time_entry_without_a_manifest_is_skipped_not_guessed_at() {
-        // An unpublished version leaves a `time` entry behind; there is nothing
-        // to compare it against.
-        let mut doc = packument(&[("1.0.0", "2020-01-01", "a", false, "")]);
-        doc["time"]["9.9.9"] = json!("2021-01-01T00:00:00.000Z");
-        let t = build(&doc, "p", None);
-        assert_eq!(t.releases.len(), 1);
+    fn a_time_entry_without_a_manifest_is_an_unpublished_release() {
+        // An unpublished version leaves a `time` entry behind: listed, flagged,
+        // and the next release still compares with the last published one.
+        let mut doc = packument(&[
+            ("1.0.0", "2020-01-01", "a", false, ""),
+            ("1.2.0", "2020-06-01", "a", false, ""),
+        ]);
+        doc["time"]["1.1.0"] = json!("2020-03-01T00:00:00.000Z");
+        let t = build(&doc, "p", Some("1.1.0"));
+        assert_eq!(t.releases.len(), 3);
+        assert_eq!(t.releases[1].events, [Event::Unpublished]);
+        assert!(t.releases[1].installed);
+        assert_eq!(t.installed_missing.as_deref(), Some("1.1.0"));
+        assert!(t.releases[2].events.is_empty(), "1.2.0 compared with 1.0.0, not with nothing");
     }
 
     #[test]

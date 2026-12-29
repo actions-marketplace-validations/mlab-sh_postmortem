@@ -17,9 +17,14 @@ type ParsedProject = (
     Vec<model::Diagnostic>,
 );
 
-/// Map a detected ecosystem to the lockfile + mlab `format` its vuln API
-/// accepts, or `None` when mlab doesn't support that format (pnpm/yarn, poetry/
-/// Pipfile, Java).
+/// Map a detected ecosystem to the file + mlab `format` its vuln API reads, or
+/// `None` when there is nothing to send (CocoaPods: OSV has no such ecosystem).
+///
+/// Every advisory lookup goes through vuln.mlab.sh. An empty format lets the
+/// service detect it from the content (yarn, pnpm, poetry, uv, Pipfile, pom.xml,
+/// gradle.lockfile); a `vuln::COORDS_*` format sends the file's parsed
+/// `(ecosystem, name, version)` coordinates instead, for the formats mlab
+/// cannot read itself.
 pub(crate) fn mlab_target(d: &detect::Detected) -> Option<(&Path, &'static str)> {
     let base = |p: &Path| {
         p.file_name()
@@ -28,11 +33,23 @@ pub(crate) fn mlab_target(d: &detect::Detected) -> Option<(&Path, &'static str)>
             .to_string()
     };
     match d {
-        detect::Detected::Node { lockfile, .. } => matches!(
-            base(lockfile).as_str(),
-            "package-lock.json" | "npm-shrinkwrap.json"
-        )
-        .then_some((lockfile.as_path(), "npm")),
+        detect::Detected::Node { lockfile, .. } => Some((
+            lockfile.as_path(),
+            match base(lockfile).as_str() {
+                "package-lock.json" | "npm-shrinkwrap.json" => "npm",
+                "bun.lock" => vuln::COORDS_MIXED,
+                _ => "",
+            },
+        )),
+        // npm (and PyPI) packages of these files; JSR has no OSV ecosystem and
+        // is left out, conda's native libraries go by their CPE (`crate::cpe`).
+        detect::Detected::Deno { lockfile, .. } => Some((lockfile.as_path(), vuln::COORDS_MIXED)),
+        detect::Detected::Conda {
+            lockfile, manifest, ..
+        } => lockfile
+            .as_deref()
+            .or(manifest.as_deref())
+            .map(|p| (p, vuln::COORDS_MIXED)),
         detect::Detected::Rust { lockfile, .. } => Some((lockfile.as_path(), "cargo")),
         detect::Detected::Php { lockfile, .. } => Some((lockfile.as_path(), "composer")),
         detect::Detected::Ruby { lockfile, .. } => Some((lockfile.as_path(), "gem")),
@@ -40,21 +57,48 @@ pub(crate) fn mlab_target(d: &detect::Detected) -> Option<(&Path, &'static str)>
             lockfile: Some(go_sum),
             ..
         } => Some((go_sum.as_path(), "go")),
+        detect::Detected::Go { manifest, .. } => Some((manifest.as_path(), vuln::COORDS_GO)),
         detect::Detected::Python {
             lockfile, manifest, ..
-        } => {
-            if lockfile
-                .as_ref()
-                .is_some_and(|p| base(p) == "requirements.txt")
-            {
-                lockfile.as_deref().map(|p| (p, "pip"))
-            } else if base(manifest) == "requirements.txt" {
-                Some((manifest.as_path(), "pip"))
-            } else {
-                None
-            }
+        } => match lockfile {
+            Some(l) if base(l).ends_with(".txt") => Some((l.as_path(), "pip")),
+            Some(l) => Some((l.as_path(), "")),
+            None if base(manifest).ends_with(".txt") => Some((manifest.as_path(), "pip")),
+            None => None,
+        },
+        detect::Detected::Java {
+            lockfile, manifest, ..
+        } => lockfile.as_deref().or(manifest.as_deref()).map(|p| (p, "")),
+        detect::Detected::Dotnet {
+            lockfile: Some(l), ..
+        } => Some((l.as_path(), "nuget")),
+        detect::Detected::Dotnet { manifest, .. } => {
+            manifest.as_deref().map(|m| (m, vuln::COORDS_NUGET))
         }
-        detect::Detected::Go { .. } | detect::Detected::Java { .. } => None,
+        detect::Detected::Swift { lockfile, .. } => Some((lockfile.as_path(), vuln::COORDS_SWIFT)),
+        detect::Detected::Dart { lockfile, .. } | detect::Detected::Elixir { lockfile, .. } => {
+            Some((lockfile.as_path(), ""))
+        }
+        detect::Detected::Conan {
+            lockfile, manifest, ..
+        } => lockfile
+            .as_deref()
+            .or(manifest.as_deref())
+            .map(|p| (p, vuln::COORDS_CONAN)),
+        detect::Detected::Scala { manifest, .. } | detect::Detected::Clojure { manifest, .. } => {
+            Some((manifest.as_path(), vuln::COORDS_MAVEN))
+        }
+        detect::Detected::Haskell {
+            lockfile, manifest, ..
+        } => lockfile
+            .as_deref()
+            .or(manifest.as_deref())
+            .map(|p| (p, vuln::COORDS_HACKAGE)),
+        detect::Detected::R { lockfile, .. } => Some((lockfile.as_path(), vuln::COORDS_CRAN)),
+        detect::Detected::Julia { lockfile, .. } => Some((lockfile.as_path(), vuln::COORDS_JULIA)),
+        detect::Detected::Vcpkg { manifest, .. } => Some((manifest.as_path(), vuln::COORDS_VCPKG)),
+        // No OSV ecosystem: no advisory source to ask.
+        detect::Detected::Cocoapods { .. } | detect::Detected::Perl { .. } => None,
     }
 }
 
@@ -113,118 +157,33 @@ pub(crate) fn parse_detected(
     omit: &[model::Scope],
 ) -> Result<ParsedProject> {
     let parse_phase = ui.phase("parsing dependencies");
+    // Ecosystems parse independently, so a multi-ecosystem project parses them
+    // on scoped threads — wall time is the slowest parser, not the sum. Results
+    // are merged in detection order and the warnings are noted after the join,
+    // also in that order, so the graph and the output stay deterministic.
+    let results: Vec<(Vec<model::Dependency>, Vec<model::Diagnostic>)> = match detected.as_slice() {
+        [eco] => {
+            parse_phase.set(format!("parsing {} manifest", eco.name()));
+            vec![parse_one(eco)]
+        }
+        many => {
+            parse_phase.set(format!("parsing {} manifests", many.len()));
+            std::thread::scope(|s| {
+                let handles: Vec<_> = many.iter().map(|eco| s.spawn(|| parse_one(eco))).collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect()
+            })
+        }
+    };
     let mut deps = Vec::new();
     let mut diags: Vec<model::Diagnostic> = Vec::new();
-    let mut diag = |eco: &str, kind: &str, message: String| {
-        parse_phase.note(format!("warn: {message}"));
-        diags.push(model::Diagnostic {
-            ecosystem: eco.into(),
-            kind: kind.into(),
-            message,
-        });
-    };
-    for eco in &detected {
-        parse_phase.set(format!("parsing {} manifest", eco.name()));
-        match eco {
-            // Dispatch Node by lockfile flavor: npm (JSON), pnpm (YAML), yarn (v1/berry).
-            detect::Detected::Node {
-                manifest, lockfile, ..
-            } => {
-                let fname = lockfile.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let parsed = match fname {
-                    "pnpm-lock.yaml" => parsers::pnpm::parse(lockfile),
-                    "yarn.lock" => parsers::yarn::parse(manifest, lockfile),
-                    _ => parsers::node::parse_lockfile(lockfile),
-                };
-                match parsed {
-                    Ok(mut d) => deps.append(&mut d),
-                    Err(e) => diag(
-                        "node",
-                        "parse_failed",
-                        format!("{fname} parse failed: {e:#}"),
-                    ),
-                }
-            }
-            detect::Detected::Python {
-                manifest, lockfile, ..
-            } => match parsers::python::parse_any(manifest, lockfile.as_deref()) {
-                Ok(mut d) => deps.append(&mut d),
-                Err(e) => diag(
-                    "python",
-                    "parse_failed",
-                    format!("python parse failed: {e:#}"),
-                ),
-            },
-            detect::Detected::Rust {
-                manifest, lockfile, ..
-            } => match parsers::rust::parse_lockfile(lockfile, Some(manifest)) {
-                Ok(mut d) => deps.append(&mut d),
-                Err(e) => diag(
-                    "rust",
-                    "parse_failed",
-                    format!("Cargo.lock parse failed: {e:#}"),
-                ),
-            },
-            detect::Detected::Ruby {
-                manifest, lockfile, ..
-            } => match parsers::ruby::parse_lockfile(lockfile, manifest.as_deref()) {
-                Ok(mut d) => deps.append(&mut d),
-                Err(e) => diag(
-                    "ruby",
-                    "parse_failed",
-                    format!("Gemfile.lock parse failed: {e:#}"),
-                ),
-            },
-            detect::Detected::Php {
-                manifest, lockfile, ..
-            } => match parsers::php::parse_lockfile(lockfile, manifest.as_deref()) {
-                Ok(mut d) => deps.append(&mut d),
-                Err(e) => diag(
-                    "php",
-                    "parse_failed",
-                    format!("composer.lock parse failed: {e:#}"),
-                ),
-            },
-            detect::Detected::Go {
-                manifest, lockfile, ..
-            } => {
-                match parsers::go::parse(manifest, lockfile.as_deref()) {
-                    Ok(mut d) => deps.append(&mut d),
-                    Err(e) => diag("go", "parse_failed", format!("go.mod parse failed: {e:#}")),
-                }
-                // go.mod carries no edge data — the graph is a flat classified list.
-                diag(
-                    "go",
-                    "flat_graph",
-                    "go graph is flat — transitive parent edges are not reconstructed offline (needs `go mod graph`)".into(),
-                );
-                for (from, to) in parsers::go::replaces(manifest) {
-                    diag(
-                        "go",
-                        "replace_directive",
-                        format!(
-                            "go.mod replaces {from} => {to} (module redirected — verify the target)"
-                        ),
-                    );
-                }
-            }
-            detect::Detected::Java {
-                manifest, lockfile, ..
-            } => {
-                match parsers::java::parse(manifest.as_deref(), lockfile.as_deref()) {
-                    Ok(mut d) => deps.append(&mut d),
-                    Err(e) => diag(
-                        "java",
-                        "parse_failed",
-                        format!("JVM manifest/lockfile parse failed: {e:#}"),
-                    ),
-                }
-                diag(
-                    "java",
-                    "flat_graph",
-                    "JVM graph is flat — Maven lists direct deps only and Gradle locks carry no edges (no transitive closure offline)".into(),
-                );
-            }
+    for (mut d, ds) in results {
+        deps.append(&mut d);
+        for diag in ds {
+            parse_phase.note(format!("warn: {}", diag.message));
+            diags.push(diag);
         }
     }
     // Parsers only classify the *direct* deps a manifest names; resolve the rest
@@ -260,6 +219,386 @@ pub(crate) fn parse_detected(
     }
 
     Ok((detected, deps, diags))
+}
+
+/// Parse one detected ecosystem: its dependencies plus the diagnostics it
+/// raised. No UI here — it runs on a worker thread in [`parse_detected`].
+fn parse_one(eco: &detect::Detected) -> (Vec<model::Dependency>, Vec<model::Diagnostic>) {
+    let mut deps = Vec::new();
+    let mut diags: Vec<model::Diagnostic> = Vec::new();
+    let mut diag = |eco: &str, kind: &str, message: String| {
+        diags.push(model::Diagnostic {
+            ecosystem: eco.into(),
+            kind: kind.into(),
+            message,
+        });
+    };
+    match eco {
+        // Dispatch Node by lockfile flavor: npm (JSON), pnpm (YAML), yarn (v1/berry).
+        detect::Detected::Node {
+            manifest, lockfile, ..
+        } => {
+            let fname = lockfile.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let parsed = match fname {
+                "pnpm-lock.yaml" => parsers::pnpm::parse(lockfile),
+                "yarn.lock" => parsers::yarn::parse(manifest, lockfile),
+                "bun.lock" => parsers::bun::parse(lockfile),
+                _ => parsers::node::parse_lockfile(lockfile),
+            };
+            match parsed {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "node",
+                    "parse_failed",
+                    format!("{fname} parse failed: {e:#}"),
+                ),
+            }
+        }
+        detect::Detected::Python {
+            manifest, lockfile, ..
+        } => match parsers::python::parse_any(manifest, lockfile.as_deref()) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "python",
+                "parse_failed",
+                format!("python parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Rust {
+            manifest, lockfile, ..
+        } => match parsers::rust::parse_lockfile(lockfile, Some(manifest)) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "rust",
+                "parse_failed",
+                format!("Cargo.lock parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Ruby {
+            manifest, lockfile, ..
+        } => match parsers::ruby::parse_lockfile(lockfile, manifest.as_deref()) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "ruby",
+                "parse_failed",
+                format!("Gemfile.lock parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Php {
+            manifest, lockfile, ..
+        } => match parsers::php::parse_lockfile(lockfile, manifest.as_deref()) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "php",
+                "parse_failed",
+                format!("composer.lock parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Go {
+            manifest, lockfile, ..
+        } => {
+            match parsers::go::parse(manifest, lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag("go", "parse_failed", format!("go.mod parse failed: {e:#}")),
+            }
+            // go.mod carries no edge data — the graph is a flat classified list.
+            diag(
+                "go",
+                "flat_graph",
+                "go graph is flat — transitive parent edges are not reconstructed offline (needs `go mod graph`)".into(),
+            );
+            for (from, to) in parsers::go::replaces(manifest) {
+                diag(
+                    "go",
+                    "replace_directive",
+                    format!(
+                        "go.mod replaces {from} => {to} (module redirected — verify the target)"
+                    ),
+                );
+            }
+        }
+        detect::Detected::Java {
+            manifest, lockfile, ..
+        } => {
+            match parsers::java::parse(manifest.as_deref(), lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "java",
+                    "parse_failed",
+                    format!("JVM manifest/lockfile parse failed: {e:#}"),
+                ),
+            }
+            diag(
+                "java",
+                "flat_graph",
+                "JVM graph is flat — Maven lists direct deps only and Gradle locks carry no edges (no transitive closure offline)".into(),
+            );
+        }
+        detect::Detected::Dotnet {
+            manifest, lockfile, ..
+        } => {
+            match parsers::dotnet::parse(manifest.as_deref(), lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "dotnet",
+                    "parse_failed",
+                    format!("NuGet lockfile/project parse failed: {e:#}"),
+                ),
+            }
+            if lockfile.is_none() {
+                diag(
+                    "dotnet",
+                    "flat_graph",
+                    "dotnet graph is flat — no packages.lock.json, so only the project's direct PackageReferences are known (enable RestorePackagesWithLockFile)".into(),
+                );
+            }
+        }
+        detect::Detected::Conan {
+            manifest, lockfile, ..
+        } => {
+            match parsers::cpp::parse_conan(lockfile.as_deref(), manifest.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "conan",
+                    "parse_failed",
+                    format!("conan.lock / conanfile parse failed: {e:#}"),
+                ),
+            }
+            let v1 = lockfile
+                .as_deref()
+                .and_then(|l| std::fs::read_to_string(l).ok())
+                .is_some_and(|s| s.contains("\"graph_lock\""));
+            if !v1 {
+                diag(
+                    "conan",
+                    "flat_graph",
+                    match lockfile {
+                        Some(_) => "conan graph is flat — a Conan 2 conan.lock lists references but records no edges",
+                        None => "conan graph is flat — no conan.lock, so only the conanfile's declared requirements are known",
+                    }
+                    .into(),
+                );
+            }
+        }
+        detect::Detected::Deno { lockfile, .. } => {
+            match parsers::deno::parse(lockfile) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag("deno", "parse_failed", format!("deno.lock parse failed: {e:#}")),
+            }
+            let remote = parsers::deno::remote_count(lockfile);
+            if remote > 0 {
+                diag(
+                    "deno",
+                    "remote_imports",
+                    format!(
+                        "{remote} URL import(s) in deno.lock `remote` (deno.land/x, esm.sh, ...) are not packages of any registry and are not assessed"
+                    ),
+                );
+            }
+            diag(
+                "deno",
+                model::DIAG_INFO,
+                "JSR packages have no OSV ecosystem: --vulns covers the npm packages only".into(),
+            );
+        }
+        detect::Detected::Conda {
+            manifest, lockfile, ..
+        } => {
+            match parsers::conda::parse(manifest.as_deref(), lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "conda",
+                    "parse_failed",
+                    format!("environment.yml / conda-lock.yml parse failed: {e:#}"),
+                ),
+            }
+            if lockfile.is_none() {
+                diag(
+                    "conda",
+                    "flat_graph",
+                    "conda graph is flat — no conda-lock.yml, so only environment.yml's declared packages are known (mostly unpinned)".into(),
+                );
+            }
+            diag(
+                "conda",
+                model::DIAG_INFO,
+                "conda packages have no OSV ecosystem: --vulns covers the pip packages and the native libraries with a known NVD CPE (openssl, zlib, sqlite, ...); the rest is unassessed".into(),
+            );
+        }
+        detect::Detected::Haskell {
+            manifest, lockfile, ..
+        } => {
+            match parsers::haskell::parse(manifest.as_deref(), lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "haskell",
+                    "parse_failed",
+                    format!("Haskell freeze/lock parse failed: {e:#}"),
+                ),
+            }
+            let stack = lockfile
+                .as_deref()
+                .is_some_and(|l| l.file_name().is_some_and(|n| n == "stack.yaml.lock"));
+            diag(
+                "haskell",
+                "flat_graph",
+                match (lockfile, stack) {
+                    (Some(_), false) => "haskell graph is flat — cabal.project.freeze pins every package but records no edges",
+                    (Some(_), true) => "haskell graph is flat — stack.yaml.lock pins only extra-deps; the snapshot's packages are `managed` (not resolved offline)",
+                    (None, _) => "haskell graph is flat — no cabal.project.freeze / stack.yaml.lock, so only the declared build-depends are known",
+                }
+                .into(),
+            );
+        }
+        detect::Detected::R {
+            manifest, lockfile, ..
+        } => {
+            match parsers::r::parse(lockfile, manifest.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag("r", "parse_failed", format!("renv.lock parse failed: {e:#}")),
+            }
+            // renv 1.0 writes `Requirements`; renv >= 1.1 the DESCRIPTION fields.
+            let edges = std::fs::read_to_string(lockfile).is_ok_and(|s| {
+                ["\"Requirements\"", "\"Depends\"", "\"Imports\"", "\"LinkingTo\""]
+                    .iter()
+                    .any(|k| s.contains(k))
+            });
+            if !edges {
+                diag(
+                    "r",
+                    "flat_graph",
+                    "r graph is flat — this renv.lock predates `Requirements` (renv < 1.0), so it records no edges".into(),
+                );
+            }
+        }
+        detect::Detected::Perl {
+            manifest, lockfile, ..
+        } => {
+            match parsers::perl::parse(manifest.as_deref(), lockfile.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "perl",
+                    "parse_failed",
+                    format!("cpanfile / cpanfile.snapshot parse failed: {e:#}"),
+                ),
+            }
+            if lockfile.is_none() {
+                diag(
+                    "perl",
+                    "flat_graph",
+                    "perl graph is flat — no cpanfile.snapshot (Carton), so only cpanfile's declared modules are known".into(),
+                );
+            }
+        }
+        detect::Detected::Julia {
+            manifest, lockfile, ..
+        } => match parsers::julia::parse(lockfile, manifest.as_deref()) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "julia",
+                "parse_failed",
+                format!("Manifest.toml parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Scala { manifest, .. } => {
+            match parsers::sbt::parse(manifest) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag("scala", "parse_failed", format!("build.sbt parse failed: {e:#}")),
+            }
+            diag(
+                "scala",
+                "flat_graph",
+                "scala graph is flat — sbt has no lockfile, so only the build's declared dependencies are known (no transitive closure offline)".into(),
+            );
+        }
+        detect::Detected::Clojure { manifest, .. } => {
+            match parsers::lein::parse(manifest) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "clojure",
+                    "parse_failed",
+                    format!("project.clj parse failed: {e:#}"),
+                ),
+            }
+            diag(
+                "clojure",
+                "flat_graph",
+                "clojure graph is flat — Leiningen has no lockfile, so only project.clj's declared dependencies are known (no transitive closure offline)".into(),
+            );
+        }
+        detect::Detected::Vcpkg {
+            manifest, status, ..
+        } => {
+            match parsers::cpp::parse_vcpkg(manifest, status.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "vcpkg",
+                    "parse_failed",
+                    format!("vcpkg manifest/status parse failed: {e:#}"),
+                ),
+            }
+            if status.is_none() {
+                diag(
+                    "vcpkg",
+                    "flat_graph",
+                    "vcpkg graph is flat — no vcpkg_installed/vcpkg/status (build not run), so only vcpkg.json's direct ports are known, versioned by the registry baseline (--vulns reads its versions from microsoft/vcpkg at that commit)".into(),
+                );
+            }
+        }
+        detect::Detected::Elixir {
+            manifest, lockfile, ..
+        } => match parsers::elixir::parse_lockfile(lockfile, manifest.as_deref()) {
+            Ok(mut d) => deps.append(&mut d),
+            Err(e) => diag(
+                "elixir",
+                "parse_failed",
+                format!("mix.lock parse failed: {e:#}"),
+            ),
+        },
+        detect::Detected::Dart { lockfile, .. } => {
+            match parsers::dart::parse_lockfile(lockfile) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "dart",
+                    "parse_failed",
+                    format!("pubspec.lock parse failed: {e:#}"),
+                ),
+            }
+            diag(
+                "dart",
+                "flat_graph",
+                "dart graph is flat — pubspec.lock marks direct vs transitive but records no edges".into(),
+            );
+        }
+        detect::Detected::Cocoapods { lockfile, .. } => {
+            match parsers::swift::parse_podfile_lock(lockfile) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "cocoapods",
+                    "parse_failed",
+                    format!("Podfile.lock parse failed: {e:#}"),
+                ),
+            }
+        }
+        detect::Detected::Swift {
+            manifest, lockfile, ..
+        } => {
+            match parsers::swift::parse_package_resolved(lockfile, manifest.as_deref()) {
+                Ok(mut d) => deps.append(&mut d),
+                Err(e) => diag(
+                    "swift",
+                    "parse_failed",
+                    format!("Package.resolved parse failed: {e:#}"),
+                ),
+            }
+            diag(
+                "swift",
+                "flat_graph",
+                "swift graph is flat — Package.resolved pins every package but records no edges".into(),
+            );
+        }
+    }
+    (deps, diags)
 }
 
 /// A resolver configured only to fill in licenses.
@@ -423,7 +762,7 @@ pub(crate) fn open_image(
     let mut files = std::collections::HashMap::new();
     match system::root_manager(&root) {
         Some(manager) => match system::inventory_at(manager, &root, system::Opts::default()) {
-            Ok(inv) => {
+            Ok((inv, file_index)) => {
                 os_phase.done(format!("{manager}: {}", inv.summary));
                 release = osv::Release::detect_in(&root);
                 if release.is_none() {
@@ -436,10 +775,11 @@ pub(crate) fn open_image(
                     });
                 }
                 deps.extend(inv.deps.iter().cloned());
-                // Only worth the directory walk when there are layers to
-                // attribute packages to.
+                // Only kept when there are layers to attribute packages to.
+                // The backend already read it for its own signals, so this is
+                // no second walk of the package database.
                 if layered {
-                    files = system::file_index_at(manager, &root);
+                    files = file_index;
                 }
                 for note in &inv.notes {
                     diags.push(model::Diagnostic {
@@ -546,6 +886,10 @@ pub(crate) fn scan_os_vulns(
     // Arch tracker and the OSV route alike.
     let settings = settings::Settings::load_or_warn();
     let net = &settings.network;
+    // `tree` calls this once per target; the agents (and their TLS setup) are
+    // built on the first call and shared by the rest of the run.
+    static AGENTS: std::sync::OnceLock<crate::settings::Agents> = std::sync::OnceLock::new();
+    let agents = AGENTS.get_or_init(|| vuln::agent(net));
 
     // Arch isn't in OSV — pacman uses its own source (the Arch Security Tracker),
     // no release needed (Arch is rolling).
@@ -557,7 +901,7 @@ pub(crate) fn scan_os_vulns(
             ),
             ui.animating(),
         );
-        match archsec::scan(&vuln::agent(net), &inv.deps, &net.endpoints.arch_security()) {
+        match archsec::scan(agents, &inv.deps, &net.endpoints.arch_security()) {
             Ok(mut v) => {
                 forest.vulnerabilities.append(&mut v);
                 loader.finish(
@@ -631,7 +975,7 @@ pub(crate) fn scan_os_vulns(
         ui.animating(),
     );
     match osv::scan(
-        &vuln::agent(net),
+        agents,
         &cache::Cache::open(),
         token.as_deref(),
         &inv.deps,

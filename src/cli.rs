@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use crate::model::{Category, Scope, Severity};
@@ -36,8 +37,9 @@ impl OmitSet {
 #[command(
     name = "postmortem",
     version,
-    about = "Supply-chain security scanner for the code you depend on. Seven ecosystems \
-plus your machine's OS packages. No telemetry; offline unless you pass --online or --vulns.",
+    about = "Supply-chain security scanner for the code you depend on. Twenty language \
+ecosystems plus your machine's OS packages. No telemetry; offline by default: \
+--online, --vulns, --webhook, fix, ghost, timeline and PR diffs use the network.",
     after_help = "Run `postmortem help` for an overview grouped by what each command answers.",
     subcommand_required = true,
     arg_required_else_help = true,
@@ -46,6 +48,21 @@ plus your machine's OS packages. No telemetry; offline unless you pass --online 
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+
+    /// Proxy for every outbound request (`http://user:pass@proxy:3128`).
+    /// Overrides `network.proxy` in ~/.postmortem/config.yml for this run.
+    #[arg(long, global = true, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Hosts reached directly, bypassing the proxy (suffix-matched,
+    /// comma-separated). Added to `network.no_proxy`.
+    #[arg(long, global = true, value_name = "HOST", value_delimiter = ',')]
+    pub no_proxy: Vec<String>,
+
+    /// PEM file of extra root CAs to trust (a TLS-inspecting proxy, an internal
+    /// mirror), on top of the public roots. Overrides `network.ca_cert`.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub ca_cert: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -92,6 +109,16 @@ pub enum Command {
     /// each is approved, and what its script actually does.
     Scripts(ScriptsArgs),
 
+    /// Compare each npm dependency's published tarball with the source it was
+    /// published from, and flag code or install hooks the source does not
+    /// explain. Online: fetches the tarball and clones the repo at the release.
+    Ghost(GhostArgs),
+
+    /// Incident response: find every project under a directory that pins a
+    /// compromised package now, or did at any point in its git history — with
+    /// the window of exposure and the commit that brought it in.
+    Hunt(HuntArgs),
+
     /// Lay a package's release history out in order: when it changed hands,
     /// when an install script appeared, when its repository moved.
     Timeline(TimelineArgs),
@@ -100,8 +127,11 @@ pub enum Command {
     /// rules, skips — with how long each has left to run.
     Allowlist(AllowlistArgs),
 
-    /// Manage the on-disk cache (~/.postmortem/cache) used by `tree --online`.
+    /// Print a ready-to-commit pipeline for GitLab CI, Azure DevOps, Jenkins
+    /// or GitHub Actions.
     Ci(CiArgs),
+
+    /// Manage the on-disk cache (~/.postmortem/cache) used by `tree --online`.
     Cache(CacheArgs),
 
     /// Audit the machine's OS-level package managers (Homebrew, pacman/AUR,
@@ -110,8 +140,82 @@ pub enum Command {
     /// `--online` adds repo reputation, `--vulns` known CVEs.
     System(SystemArgs),
 
+    /// Evaluate the project against the CIRSEC dependency baseline (CB-DEP):
+    /// release-age gates, frozen installs, install scripts, registries, CI.
+    /// Offline by default; `--online` and `--vulns` add the controls that need
+    /// registry history or advisories.
+    Harden(HardenArgs),
+
     /// Show an overview of postmortem: what it does and the available commands.
     Help,
+}
+
+/// Arguments for `postmortem harden <path>`.
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct HardenArgs {
+    #[command(subcommand)]
+    pub action: Option<HardenAction>,
+
+    /// Project directory to evaluate.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Baseline profile: `baseline` (30 controls) or `hardened` (all 36;
+    /// `high` is accepted). Config: `[harden] level`. Default: baseline.
+    #[arg(long, value_enum)]
+    pub level: Option<crate::harden::Level>,
+
+    /// Go ONLINE for the controls that need registry history: release age of
+    /// every installed version, package age, provenance, archived repositories.
+    #[arg(long)]
+    pub online: bool,
+
+    /// Check the lockfiles against known and malicious-package advisories
+    /// (vuln.mlab.sh).
+    #[arg(long)]
+    pub vulns: bool,
+
+    /// Emit the result as JSON instead of the terminal view.
+    #[arg(long)]
+    pub json: bool,
+
+    /// POST the JSON report to this URL instead of printing it.
+    ///
+    /// Produces exactly what `--json` produces; pass both to print it as well.
+    #[arg(long, value_name = "URL")]
+    pub webhook: Option<String>,
+
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Config file to read `[harden]` from (default: <path>/postmortem.conf).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Disable the animated progress UI.
+    #[arg(long)]
+    pub no_progress: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HardenAction {
+    /// List every CIRSEC control: severity, profile, and what postmortem checks
+    /// automatically, online, partly, or not at all.
+    Info(HardenInfoArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HardenInfoArgs {
+    /// Only the controls of this profile (`hardened` lists all 36).
+    #[arg(long, value_enum)]
+    pub level: Option<crate::harden::Level>,
+
+    /// Emit the catalogue as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `postmortem hook <action>`.
@@ -198,7 +302,8 @@ pub struct ScriptsArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -206,6 +311,89 @@ pub struct ScriptsArgs {
     /// Off by default: an inventory is a report until you ask it to gate.
     #[arg(long)]
     pub fail_on_pending: bool,
+
+    /// Disable the animated progress UI.
+    #[arg(long)]
+    pub no_progress: bool,
+}
+
+/// Arguments for `postmortem ghost <path>`.
+#[derive(Args, Debug)]
+pub struct GhostArgs {
+    /// Project directory whose npm dependencies to check.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Check transitive dependencies too, not only the direct ones.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Check only this package (direct or transitive). Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub package: Vec<String>,
+
+    /// Omit a dependency set. Repeatable — see the dependency-scopes docs.
+    #[arg(long, value_enum)]
+    pub omit: Vec<OmitSet>,
+
+    /// Emit the report as JSON instead of the terminal view.
+    #[arg(long)]
+    pub json: bool,
+
+    /// POST the JSON report to this URL instead of printing it.
+    ///
+    /// Produces exactly what `--json` produces; pass both to print it as well.
+    /// A delivery that fails is an error, not a warning — a webhook nobody
+    /// notices has stopped arriving is worse than one that never worked.
+    #[arg(long, value_name = "URL")]
+    pub webhook: Option<String>,
+
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Disable the animated progress UI.
+    #[arg(long)]
+    pub no_progress: bool,
+}
+
+/// Arguments for `postmortem hunt <target>...`.
+#[derive(Args, Debug)]
+pub struct HuntArgs {
+    /// What to hunt: `name`, `name@1.2.3` or `@scope/name@1.2.3`. `name` alone
+    /// (or `name@*`) matches any version.
+    pub targets: Vec<String>,
+
+    /// Read more targets from a file, one per line (`name@version`,
+    /// `name,version` or `name version`; `#` starts a comment).
+    #[arg(long, value_name = "FILE")]
+    pub feed: Option<PathBuf>,
+
+    /// Where to look. Repeatable. Every project below is found, in parallel.
+    #[arg(long = "in", value_name = "DIR", default_value = ".")]
+    pub within: Vec<PathBuf>,
+
+    /// Only check what is pinned now; skip replaying git history.
+    #[arg(long)]
+    pub no_history: bool,
+
+    /// Emit the report as JSON instead of the terminal view.
+    #[arg(long)]
+    pub json: bool,
+
+    /// POST the JSON report to this URL instead of printing it.
+    ///
+    /// Produces exactly what `--json` produces; pass both to print it as well.
+    /// A delivery that fails is an error, not a warning — a webhook nobody
+    /// notices has stopped arriving is worse than one that never worked.
+    #[arg(long, value_name = "URL")]
+    pub webhook: Option<String>,
+
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 
     /// Disable the animated progress UI.
     #[arg(long)]
@@ -239,7 +427,8 @@ pub struct TimelineArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -276,7 +465,8 @@ pub struct AllowlistArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -315,7 +505,8 @@ pub struct FixArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -374,6 +565,10 @@ pub struct SystemArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// With --json: write it to this file instead of stdout. `-` is stdout.
+    #[arg(short, long, requires = "json")]
+    pub output: Option<PathBuf>,
+
     /// POST the JSON report to this URL instead of printing it.
     ///
     /// Produces exactly what `--json` produces; pass both to print it as well.
@@ -386,6 +581,12 @@ pub struct SystemArgs {
     /// stats (Homebrew `homepage` → GitHub). Touches the network.
     #[arg(long)]
     pub online: bool,
+
+    /// With --online: drop the low-stars signal. Stars measure popularity, which
+    /// says little in a niche ecosystem or for an internal fork. Config:
+    /// `tree.low_stars: false`, or `tree.min_stars_by_ecosystem` per ecosystem.
+    #[arg(long, requires = "online")]
+    pub no_low_stars: bool,
 
     /// With --online, also fetch each repo's language breakdown (one extra,
     /// cached, call per repo).
@@ -478,6 +679,16 @@ pub struct InspectArgs {
     #[arg(long)]
     pub allow_test_files: bool,
 
+    /// Emit JSON instead of the terminal view (or, with --deep, instead of
+    /// the Markdown report).
+    #[arg(long)]
+    pub json: bool,
+
+    /// Write to this file. `-` is stdout. Defaults to stdout, except --deep
+    /// which writes `postmortem-inspect-<pkg>.md` (`.json` with --json).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
     /// Disable the animated progress UI.
     #[arg(long)]
     pub no_progress: bool,
@@ -502,6 +713,12 @@ pub struct DiffArgs {
     #[arg(long)]
     pub online: bool,
 
+    /// With --online: drop the low-stars signal. Stars measure popularity, which
+    /// says little in a niche ecosystem or for an internal fork. Config:
+    /// `tree.low_stars: false`, or `tree.min_stars_by_ecosystem` per ecosystem.
+    #[arg(long, requires = "online")]
+    pub no_low_stars: bool,
+
     /// Report known vulnerabilities against the packages the change introduces.
     #[arg(long)]
     pub vulns: bool,
@@ -518,7 +735,8 @@ pub struct DiffArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -551,8 +769,9 @@ pub struct SbomArgs {
     #[arg(long, value_name = "REF", conflicts_with = "path")]
     pub image: Option<String>,
 
-    /// Write output to file. Pass `-` for stdout. When omitted, a file named
-    /// `postmortem-sbom-[MM.DD.YYYY-HH.MM].json` is written in the cwd.
+    /// Write output to file. Pass `-` for stdout, the default when stdout is
+    /// redirected. On a terminal, defaults to a file named
+    /// `postmortem-sbom-[MM.DD.YYYY-HH.MM].json` in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -609,7 +828,8 @@ pub struct WhyArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -655,6 +875,12 @@ pub struct AuditArgs {
     #[arg(long)]
     pub online: bool,
 
+    /// With --online: drop the low-stars signal. Stars measure popularity, which
+    /// says little in a niche ecosystem or for an internal fork. Config:
+    /// `tree.low_stars: false`, or `tree.min_stars_by_ecosystem` per ecosystem.
+    #[arg(long, requires = "online")]
+    pub no_low_stars: bool,
+
     /// With --online, also fetch each repo's language breakdown.
     #[arg(long)]
     pub languages: bool,
@@ -685,7 +911,8 @@ pub struct AuditArgs {
     #[arg(long, conflicts_with = "json")]
     pub gitlab: bool,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -776,7 +1003,8 @@ pub struct LicensesArgs {
     #[arg(long, value_name = "URL")]
     pub webhook: Option<String>,
 
-    /// Write output to file. Pass `-` to force stdout.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected; on a terminal, a dated file in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -951,8 +1179,9 @@ pub struct TreeArgs {
     #[arg(long, conflicts_with_all = ["json", "gitlab"])]
     pub html: bool,
 
-    /// Write output to file. Pass `-` to force stdout. When omitted for --json a
-    /// file named `postmortem-tree-[MM.DD.YYYY-HH.MM].json` is written in the cwd.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected. On a terminal, a machine format defaults to a file named
+    /// `postmortem-tree-[MM.DD.YYYY-HH.MM].<ext>` in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
@@ -960,6 +1189,12 @@ pub struct TreeArgs {
     /// reputation stats + identity/provenance signals. Touches the network.
     #[arg(long)]
     pub online: bool,
+
+    /// With --online: drop the low-stars signal. Stars measure popularity, which
+    /// says little in a niche ecosystem or for an internal fork. Config:
+    /// `tree.low_stars: false`, or `tree.min_stars_by_ecosystem` per ecosystem.
+    #[arg(long, requires = "online")]
+    pub no_low_stars: bool,
 
     /// With --online, also fetch each repo's language breakdown (one extra,
     /// cached, call per repo). Without it, only GitHub's free primary language
@@ -1076,15 +1311,21 @@ pub struct ScanArgs {
     #[arg(long, conflicts_with_all = ["json", "html"])]
     pub sarif: bool,
 
-    /// Write output to file. Pass `-` to force stdout. When omitted for
-    /// `--json` / `--html` / `--sarif`, a file named
-    /// `postmortem-report-[MM.DD.YYYY-HH.MM].<ext>` is written in the cwd.
+    /// Write output to file. Pass `-` to force stdout, the default when stdout
+    /// is redirected. On a terminal, a machine format defaults to a file named
+    /// `postmortem-report-[MM.DD.YYYY-HH.MM].<ext>` in the cwd.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
     /// Minimum severity that causes a non-zero exit code (CI gate)
     #[arg(long, value_enum, default_value_t = Severity::High)]
     pub severity: Severity,
+
+    /// Report only the findings absent from this prior `scan --json`, and gate
+    /// on those alone. One path at a time; not for --image, whose files are
+    /// unpacked somewhere else on every run.
+    #[arg(long, value_name = "FILE", conflicts_with = "image")]
+    pub baseline: Option<PathBuf>,
 
     /// Skip every analyzer — only emit the SBOM
     #[arg(long)]
@@ -1113,6 +1354,11 @@ pub struct ScanArgs {
     /// Skip the dependency table in terminal output (findings only)
     #[arg(long)]
     pub no_deps: bool,
+
+    /// List every finding on its own line in terminal output. By default only
+    /// critical and high ones are; the others are one line per package.
+    #[arg(long)]
+    pub details: bool,
 
     /// Hide findings whose severity is below this threshold from the report
     #[arg(long, value_enum)]
@@ -1176,13 +1422,16 @@ impl OutputTarget {
         match user_choice {
             Some(p) if p.as_os_str() == "-" => OutputTarget::Stdout,
             Some(p) => OutputTarget::File(p.to_path_buf()),
+            // `--json | jq` and `--json > f` get the report; only a person at a
+            // terminal, who would see it scroll past, gets a dated file.
+            None if !std::io::stdout().is_terminal() => OutputTarget::Stdout,
             None => OutputTarget::File(default_named(stem, ext)),
         }
     }
 
     /// Emit a machine-readable report.
     ///
-    /// `--json` writes it where it always went; `--webhook` delivers it. Asking
+    /// `--json` writes it to its [`OutputTarget`]; `--webhook` delivers it. Asking
     /// only for the webhook delivers and writes nothing — a caller that wanted
     /// a file would have said so.
     pub fn emit(
@@ -1201,7 +1450,13 @@ impl OutputTarget {
     pub fn write(&self, data: &str) -> Result<()> {
         match self {
             OutputTarget::Stdout => {
-                print!("{data}");
+                // A trailing newline, so the shell prompt doesn't land on the
+                // JSON's closing brace.
+                if data.ends_with('\n') {
+                    print!("{data}");
+                } else {
+                    println!("{data}");
+                }
                 Ok(())
             }
             OutputTarget::File(p) => {
@@ -1218,6 +1473,18 @@ pub fn default_named(stem: &str, ext: &str) -> PathBuf {
     // No `:` in the stamp: it is illegal in a Windows filename (drive and
     // alternate-data-stream separator), and a default output path is exactly
     // where that bites. One format on every platform, so the docs stay honest.
-    let stamp = chrono::Local::now().format("%m.%d.%Y-%H.%M");
+    let stamp = jiff::ZonedDateTime::now().strftime("%m.%d.%Y-%H.%M");
     PathBuf::from(format!("postmortem-{stem}-[{stamp}].{ext}"))
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn the_default_file_is_dated_and_legal_on_windows() {
+        let name = default_named("report", "json").display().to_string();
+        assert!(name.starts_with("postmortem-report-[") && name.ends_with("].json"), "{name}");
+        assert!(!name.contains(':'), "{name}");
+    }
 }

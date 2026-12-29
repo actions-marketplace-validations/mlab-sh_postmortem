@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// `postmortem audit <path>` — unify the static scan, dependency inventory, and
 /// (opt-in) online reputation + known vulns into one graded verdict.
 pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
-    let started = chrono::Utc::now();
+    let started = jiff::Timestamp::now();
     let ui = ui::Ui::new(!args.no_progress);
     // `content_root` is where the code being analyzed lives; `config_root` is
     // where this project's own policy is read from. They are the same directory
@@ -62,7 +62,7 @@ pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
         // What the image declares about itself is judged by the same policy as
         // the code inside it.
         let f = [f, declared].concat();
-        let applied = cfg.apply(f, chrono::Local::now().date_naive());
+        let applied = cfg.apply(f, jiff::ZonedDateTime::now().date());
         for e in &applied.expired {
             eprintln!("warn: ignore rule no longer applies — {e}");
         }
@@ -83,6 +83,13 @@ pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
         // Only unintended incompleteness counts against the verdict; a
         // deliberate `--omit` must not turn a clean project into a WARN.
         diagnostics: diags.iter().filter(|d| d.is_incompleteness()).count(),
+        // Kept out of `forest.diagnostics`: the GitLab report is about the graph
+        // and its advisories, which unread package code does not make partial.
+        code_not_scanned: analyze::code_not_scanned(&detected, &deps)
+            .into_iter()
+            .filter(|d| d.kind == model::DIAG_CODE_NOT_SCANNED)
+            .map(|d| d.ecosystem)
+            .collect(),
         ..Default::default()
     };
 
@@ -97,36 +104,49 @@ pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
         }
     }
     let mut settings = settings::Settings::load_or_warn();
-    if args.online {
+    settings.tree.low_stars &= !args.no_low_stars;
+    let resolver = if args.online {
         let tokens = resolve::Tokens {
             github: settings.resolve_github_token()?,
             gitlab: settings.gitlab_token(),
             codeberg: settings.codeberg_token(),
         };
-        let resolver =
+        Some(
             resolve::Resolver::with_network(tokens, settings.tree.clone(), &settings.network)
                 .with_languages(args.languages)
-                .with_licenses(true);
-        let resolutions = resolver.resolve_all(&deps, &ui);
+                .with_licenses(true),
+        )
+    } else {
+        None
+    };
+    // The lockfile advisory scans need nothing from the resolution, so they
+    // run alongside it rather than after it.
+    let (resolutions, lock_vulns) = std::thread::scope(|s| {
+        let lock_vulns = args.vulns.then(|| {
+            let net = settings.network.clone();
+            let (agent, cache, token) = (
+                vuln::agent(&net),
+                cache::Cache::open(),
+                settings.vuln_token(),
+            );
+            let scan_url = vuln::scan_url(&net);
+            let targets: Vec<_> = detected.iter().filter_map(mlab_target).collect();
+            s.spawn(move || vuln::scan_many(&agent, &cache, token.as_deref(), &targets, &scan_url))
+        });
+        let resolutions = resolver.as_ref().map(|r| r.resolve_all(&deps, &ui));
+        (
+            resolutions,
+            lock_vulns.map(|h| h.join().expect("vuln scan thread")),
+        )
+    });
+    if let Some(resolutions) = resolutions {
         resolve::apply_licenses(&mut deps, &resolutions);
         tree::enrich(&mut forest, &resolutions);
         tree::score(&mut forest);
     }
-    if args.vulns {
-        let net = settings.network.clone();
-        let (agent, cache, token) = (
-            vuln::agent(&net),
-            cache::Cache::open(),
-            settings.vuln_token(),
-        );
-        let scan_url = vuln::scan_url(&net);
-        for d in &detected {
-            if let Some((lock, fmt)) = mlab_target(d)
-                && let Ok(mut v) =
-                    vuln::scan(&agent, &cache, token.as_deref(), lock, fmt, &scan_url)
-            {
-                forest.vulnerabilities.append(&mut v);
-            }
+    if let Some(scans) = lock_vulns {
+        for v in scans.into_iter().flatten() {
+            vuln::merge(&mut forest.vulnerabilities, v);
         }
         // The OS layer of an image, pinned to the release read from the image
         // rather than from this machine.
@@ -136,7 +156,7 @@ pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
     }
 
     // The CI gate, sharing `tree`'s policy: the `[gate]` table plus CLI flags.
-    let today = chrono::Local::now().date_naive();
+    let today = jiff::ZonedDateTime::now().date();
     let policy = build_gate_policy(
         load_gate_config(&config_root, args.config.as_deref()),
         args.max_risk,
@@ -196,8 +216,8 @@ pub(crate) fn run_audit(args: cli::AuditArgs) -> Result<()> {
         let plan = fix::plan(&deps, &forest.vulnerabilities);
         let out = report::gitlab::render_tree(
             &forest,
-            &started.to_rfc3339(),
-            &chrono::Utc::now().to_rfc3339(),
+            &report::gitlab::time(started),
+            &report::gitlab::time(jiff::Timestamp::now()),
             Some(&plan),
         )?;
         cli::OutputTarget::emit(
@@ -292,7 +312,7 @@ fn prepare(args: &cli::AuditArgs, ui: &ui::Ui) -> Result<Prepared> {
         .canonicalize()
         .with_context(|| format!("cannot resolve path {}", path.display()))?;
     let Some((detected, deps, diags)) = detect_and_parse(&root, ui, &omit)? else {
-        std::process::exit(2);
+        anyhow::bail!("no supported ecosystem detected at {}", root.display());
     };
     Ok(Prepared {
         label: root.display().to_string(),

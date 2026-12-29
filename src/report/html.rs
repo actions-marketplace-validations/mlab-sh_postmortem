@@ -25,6 +25,8 @@ const STYLE: &str = r##"<style>
   .badge-info     { background: #757575; color: white; }
   details { margin-top: 2rem; }
   details summary { cursor: pointer; font-weight: 600; }
+  .diag { border-left: 3px solid #fb8c00; padding: 0.5rem 1rem; margin: 1rem 0; background: #fb8c0016; }
+  .diag ul { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }
 </style>
 "##;
 
@@ -116,7 +118,7 @@ pub fn render(report: &Report) -> String {
   <div class="card"><b>{info}</b>info</div>
 </div>
 <div>ecosystems: <code>{ecos}</code></div>
-
+{diags}
 <h2>Findings</h2>
 <table>
   <thead><tr><th>severity</th><th>dependency</th><th>category</th><th>detail</th><th>location</th><th></th></tr></thead>
@@ -143,6 +145,7 @@ pub fn render(report: &Report) -> String {
         low = low,
         info = info,
         ecos = esc(&report.ecosystems.join(", ")),
+        diags = diagnostics_html(&report.diagnostics),
         findings_body = if findings_html.is_empty() {
             r#"<tr><td colspan="5" style="text-align:center;color:#888;">no findings</td></tr>"#
                 .to_string()
@@ -151,6 +154,24 @@ pub fn render(report: &Report) -> String {
         },
         deps_body = deps_html,
     )
+}
+
+/// The "results may be incomplete" box, empty when there is nothing to say.
+fn diagnostics_html(diags: &[crate::model::Diagnostic]) -> String {
+    let mut diag_html = String::new();
+    if !diags.is_empty() {
+        diag_html.push_str(r#"<div class="diag"><b>⚠ diagnostics</b><ul>"#);
+        for d in diags {
+            diag_html.push_str(&format!(
+                "<li><code>{}</code> [{}] {}</li>",
+                esc(&d.kind),
+                esc(&d.ecosystem),
+                esc(&d.message)
+            ));
+        }
+        diag_html.push_str("</ul></div>");
+    }
+    diag_html
 }
 
 fn sev_class(s: Severity) -> &'static str {
@@ -174,11 +195,25 @@ fn sev_label(s: Severity) -> &'static str {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let mut out = String::with_capacity(s.len());
+    esc_into(&mut out, s);
+    out
+}
+
+/// [`esc`] appended to `out`: one pass, no intermediate strings (the chained
+/// `replace` it replaces built five). Same output — `&` is the only character
+/// an escape introduces, and it is escaped only where it was in the input.
+fn esc_into(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
 }
 
 /// The `tree --html` report.
@@ -253,19 +288,7 @@ pub fn render_tree(tree: &crate::tree::Tree) -> String {
         }
     }
 
-    let mut diag_html = String::new();
-    if !tree.diagnostics.is_empty() {
-        diag_html.push_str(r#"<div class="diag"><b>⚠ graph diagnostics</b><ul>"#);
-        for d in &tree.diagnostics {
-            diag_html.push_str(&format!(
-                "<li><code>{}</code> [{}] {}</li>",
-                esc(&d.kind),
-                esc(&d.ecosystem),
-                esc(&d.message)
-            ));
-        }
-        diag_html.push_str("</ul></div>");
-    }
+    let diag_html = diagnostics_html(&tree.diagnostics);
 
     // Sections that depend on an opt-in flag say so rather than rendering an
     // empty table that reads like "we looked and found nothing".
@@ -306,8 +329,6 @@ pub fn render_tree(tree: &crate::tree::Tree) -> String {
 <title>postmortem — dependency tree</title>
 {style}
 <style>
-  .diag {{ border-left: 3px solid #fb8c00; padding: 0.5rem 1rem; margin: 1rem 0; background: #fb8c0016; }}
-  .diag ul {{ margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }}
   .forest {{ font-family: ui-monospace, monospace; font-size: 0.85rem; line-height: 1.5; }}
   .forest ul {{ list-style: none; padding-left: 1.2rem; border-left: 1px solid #ccc4; }}
 </style>
@@ -357,31 +378,40 @@ fn collect<'a>(nodes: &'a [crate::tree::Node], out: &mut Vec<&'a crate::tree::No
 
 /// The forest as nested lists — plain HTML, so it prints and searches natively.
 fn forest_html(nodes: &[crate::tree::Node]) -> String {
+    let mut s = String::new();
+    forest_into(&mut s, nodes);
+    s
+}
+
+/// The forest as nested lists, appended to `s`. One buffer for the whole
+/// forest: returning a `String` per subtree copied every subtree into its
+/// parent's `format!`, O(N·depth) bytes moved.
+fn forest_into(s: &mut String, nodes: &[crate::tree::Node]) {
+    use std::fmt::Write;
     if nodes.is_empty() {
-        return String::new();
+        return;
     }
-    let mut s = String::from("<ul>");
+    s.push_str("<ul>");
     for n in nodes {
-        let risk = match n.risk {
-            Some(r) if r > 0 => format!(r#" <span class="loc">risk {r}</span>"#),
-            _ => String::new(),
-        };
+        s.push_str("<li>");
+        esc_into(s, &n.name);
+        s.push_str("<span class=\"loc\">@");
+        esc_into(s, &n.version);
+        s.push_str("</span>");
+        if let Some(r) = n.risk
+            && r > 0
+        {
+            let _ = write!(s, r#" <span class="loc">risk {r}</span>"#);
+        }
         // The terminal view marks these too; without them a collapsed diamond
         // dep looks like a leaf that genuinely has no children.
-        let mark = if n.deduped {
-            r#" <span class="loc">(*)</span>"#
+        if n.deduped {
+            s.push_str(r#" <span class="loc">(*)</span>"#);
         } else if n.truncated {
-            r#" <span class="loc">(…)</span>"#
-        } else {
-            ""
-        };
-        s.push_str(&format!(
-            "<li>{}<span class=\"loc\">@{}</span>{risk}{mark}{}</li>",
-            esc(&n.name),
-            esc(&n.version),
-            forest_html(&n.children),
-        ));
+            s.push_str(r#" <span class="loc">(…)</span>"#);
+        }
+        forest_into(s, &n.children);
+        s.push_str("</li>");
     }
     s.push_str("</ul>");
-    s
 }

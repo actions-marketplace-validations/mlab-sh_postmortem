@@ -23,14 +23,15 @@ pub(crate) fn run_why(args: cli::WhyArgs) -> Result<()> {
     if args.blast {
         // The behavioural half needs the offline analyzers; the positional half
         // does not, so a failure there would still leave a useful answer — but
-        // running them is cheap and local, so they always run.
+        // running them is cheap and local, so they always run — over the
+        // package's own files only, the only findings `blast` looks at.
         let findings = {
-            let f = analyze::run_all(&detected, &deps, &ui);
+            let f = analyze::run_for_package(&detected, &deps, &ui, &args.package);
             analyze::drop_test_iocs(f, false, &root)
         };
         // Whether the dependencies' own code was on disk decides between "no
         // install hook" and "could not check" — see `blast::Trigger::Unknown`.
-        let code_scanned = analyze::scans_dependency_code(&detected);
+        let code_scanned = analyze::scans_dependency_code(&detected, &deps, Some(&args.package));
         let Some(b) = blast::analyze(&deps, &findings, &args.package, code_scanned) else {
             anyhow::bail!("{} is not in the dependency graph", args.package);
         };

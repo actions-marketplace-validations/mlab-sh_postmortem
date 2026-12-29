@@ -179,15 +179,16 @@ impl WebhookSettings {
 
 /// How postmortem reaches the network.
 ///
-/// Lives in the config file rather than in flags or environment variables on
-/// purpose: this is a property of the *machine*, not of a run. A build agent
-/// behind a proxy needs it on every invocation of every command, and expressing
-/// that as flags means every CI step repeats them and drifts.
+/// Lives in the config file first: this is a property of the *machine*, not of
+/// a run, and a build agent behind a proxy needs it on every invocation. The
+/// global `--proxy` / `--no-proxy` / `--ca-cert` flags override it for one run
+/// (see [`set_cli_overrides`]).
 ///
 /// ```yaml
 /// network:
 ///   proxy: "http://proxy.corp:3128"
 ///   no_proxy: ["nexus.corp", "github.corp"]
+///   ca_cert: "/etc/ssl/corp-root.pem"
 ///   endpoints:
 ///     npm: "https://nexus.corp/repository/npm-proxy"
 ///     github: "https://github.corp/api/v3"
@@ -204,6 +205,11 @@ pub struct NetworkSettings {
     /// `corp.example` also covers `nexus.corp.example`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub no_proxy: Vec<String>,
+    /// PEM file of extra root CAs (a TLS-inspecting proxy's, an internal
+    /// mirror's). **Added to** the public roots, not a replacement for them, so
+    /// public hosts reached via `no_proxy` keep working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
     /// Base-URL overrides per service. Absent entries keep the public default.
     pub endpoints: Endpoints,
 }
@@ -234,6 +240,30 @@ pub struct Endpoints {
     /// Packagist API. Default `https://packagist.org`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packagist: Option<String>,
+    /// CocoaPods trunk API. Default `https://trunk.cocoapods.org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cocoapods: Option<String>,
+    /// JSR API (Deno). Default `https://api.jsr.io`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsr: Option<String>,
+    /// Hackage (Haskell). Default `https://hackage.haskell.org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hackage: Option<String>,
+    /// crandb, the CRAN metadata API (R). Default `https://crandb.r-pkg.org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crandb: Option<String>,
+    /// MetaCPAN API (Perl). Default `https://fastapi.metacpan.org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metacpan: Option<String>,
+    /// Clojars API (Clojure). Default `https://clojars.org`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clojars: Option<String>,
+    /// Hex API (Elixir / Erlang). Default `https://hex.pm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hex: Option<String>,
+    /// pub.dev API (Dart / Flutter). Default `https://pub.dev`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pub_dev: Option<String>,
     /// deps.dev API (Java and Go licenses). Default `https://api.deps.dev`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deps_dev: Option<String>,
@@ -290,6 +320,30 @@ impl Endpoints {
     pub fn packagist(&self) -> String {
         base(&self.packagist, "https://packagist.org")
     }
+    pub fn cocoapods(&self) -> String {
+        base(&self.cocoapods, "https://trunk.cocoapods.org")
+    }
+    pub fn jsr(&self) -> String {
+        base(&self.jsr, "https://api.jsr.io")
+    }
+    pub fn hackage(&self) -> String {
+        base(&self.hackage, "https://hackage.haskell.org")
+    }
+    pub fn crandb(&self) -> String {
+        base(&self.crandb, "https://crandb.r-pkg.org")
+    }
+    pub fn metacpan(&self) -> String {
+        base(&self.metacpan, "https://fastapi.metacpan.org")
+    }
+    pub fn clojars(&self) -> String {
+        base(&self.clojars, "https://clojars.org")
+    }
+    pub fn hex(&self) -> String {
+        base(&self.hex, "https://hex.pm")
+    }
+    pub fn pub_dev(&self) -> String {
+        base(&self.pub_dev, "https://pub.dev")
+    }
     pub fn deps_dev(&self) -> String {
         base(&self.deps_dev, "https://api.deps.dev")
     }
@@ -319,14 +373,118 @@ impl Endpoints {
     }
 }
 
+/// One run's `--proxy` / `--no-proxy` / `--ca-cert`, layered over the config
+/// file by [`Settings::load`].
+#[derive(Debug, Default)]
+pub struct NetworkOverrides {
+    pub proxy: Option<String>,
+    pub no_proxy: Vec<String>,
+    pub ca_cert: Option<PathBuf>,
+}
+
+static CLI_NETWORK: std::sync::OnceLock<NetworkOverrides> = std::sync::OnceLock::new();
+
+/// Record the command line's network flags, once, before any command runs.
+///
+/// A CA file given on the command line is checked here and is fatal when
+/// unusable: the user asked for it on this very run, so carrying on would only
+/// trade a clear error for a wall of `UnknownIssuer` failures.
+pub fn set_cli_overrides(o: NetworkOverrides) -> Result<()> {
+    if let Some(p) = &o.ca_cert {
+        load_ca(p)?;
+    }
+    if let Some(u) = o.proxy.as_deref().filter(|u| !u.trim().is_empty()) {
+        ureq::Proxy::new(u.trim()).with_context(|| format!("--proxy {u:?}"))?;
+    }
+    let _ = CLI_NETWORK.set(o);
+    Ok(())
+}
+
+impl NetworkOverrides {
+    /// Flags win over the file; `--no-proxy` adds to the file's list.
+    fn apply_to(&self, net: &mut NetworkSettings) {
+        if self.proxy.is_some() {
+            net.proxy = self.proxy.clone();
+        }
+        if self.ca_cert.is_some() {
+            net.ca_cert = self.ca_cert.clone();
+        }
+        net.no_proxy.extend(self.no_proxy.iter().cloned());
+    }
+}
+
+/// Every certificate in a PEM file, or an error naming the file.
+fn load_ca(path: &Path) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>> {
+    use rustls_pki_types::pem::PemObject;
+    let certs = rustls_pki_types::CertificateDer::pem_file_iter(path)
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| match e {
+            rustls_pki_types::pem::Error::Io(io) => anyhow::anyhow!(io),
+            other => anyhow::anyhow!("{other:?}"),
+        })
+        .with_context(|| format!("reading CA certificates from {}", path.display()))?;
+    if certs.is_empty() {
+        anyhow::bail!("no PEM certificate found in {}", path.display());
+    }
+    Ok(certs)
+}
+
+/// What every agent carries: the `User-Agent` naming postmortem (crates.io and
+/// the GitHub API reject requests without one) and the TLS roots.
+fn with_defaults(
+    builder: ureq::AgentBuilder,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+) -> ureq::AgentBuilder {
+    let builder = builder.user_agent(concat!("postmortem/", env!("CARGO_PKG_VERSION")));
+    match tls {
+        Some(c) => builder.tls_config(c),
+        None => builder,
+    }
+}
+
+/// rustls config trusting the public roots ureq ships plus every cert in `path`.
+fn tls_config(path: &Path) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for cert in load_ca(path)? {
+        roots
+            .add(cert)
+            .with_context(|| format!("unusable CA certificate in {}", path.display()))?;
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(config))
+}
+
 impl NetworkSettings {
-    /// Apply the proxy to a ureq agent builder.
+    /// Trust `ca_cert` in addition to the public roots.
+    ///
+    /// Same policy as a bad proxy URL: warn and carry on with the public roots.
+    /// A bad CA on the command line never gets here — [`set_cli_overrides`]
+    /// already refused it.
+    fn tls(&self) -> Option<std::sync::Arc<rustls::ClientConfig>> {
+        let path = self.ca_cert.as_ref()?;
+        tls_config(path)
+            .inspect_err(|e| eprintln!("warn: ignoring network.ca_cert — {e:#}"))
+            .ok()
+    }
+
+    /// Apply the `User-Agent`, the proxy and the extra root CA to a ureq agent
+    /// builder.
     ///
     /// An unparseable proxy URL warns and is skipped rather than aborting: the
     /// run may still reach an internal mirror directly, and failing the whole
     /// command over a config typo helps nobody. The warning goes to stderr so it
     /// cannot corrupt a machine format on stdout.
     pub fn apply(&self, builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+        self.apply_proxy(with_defaults(builder, self.tls()))
+    }
+
+    fn apply_proxy(&self, builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
         let Some(url) = self
             .proxy
             .as_deref()
@@ -345,11 +503,36 @@ impl NetworkSettings {
     }
 
     /// Build the agent pair for these settings.
+    ///
+    /// `timeout` bounds each socket read and write — the wait for a response,
+    /// and any stall mid-body — not the whole exchange. An overall deadline
+    /// counted the body too, so a 20 MB packument or a 50 MiB tarball on a slow
+    /// link timed out while bytes were still arriving.
     pub fn agents(&self, timeout: std::time::Duration) -> Agents {
-        let direct = ureq::AgentBuilder::new().timeout(timeout).build();
-        let proxied = self
-            .apply(ureq::AgentBuilder::new().timeout(timeout))
-            .build();
+        // ureq keeps one idle connection per host by default, so with several
+        // workers on one registry every response but one closed its socket and
+        // the next request paid a fresh TCP + TLS handshake.
+        // The CA applies to both: the internal mirror reached directly is the
+        // host most likely to carry the corporate certificate.
+        let tls = self.tls();
+        let builder = || {
+            with_defaults(
+                ureq::AgentBuilder::new()
+                    .timeout_connect(timeout.min(std::time::Duration::from_secs(5)))
+                    .timeout_read(timeout)
+                    .timeout_write(timeout)
+                    .max_idle_connections_per_host(16)
+                    // A renamed GitHub repo answers its API call with a 301 to the
+                    // new name. ureq drops `Authorization` on any redirect by
+                    // default, so the retry went out anonymous, hit the 60/h IP
+                    // limit, and its 403 read as the token being spent — ending
+                    // every repo stat of the run.
+                    .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost),
+                tls.clone(),
+            )
+        };
+        let direct = builder().build();
+        let proxied = self.apply_proxy(builder()).build();
         Agents {
             proxied,
             direct,
@@ -390,7 +573,7 @@ impl Agents {
 }
 
 /// The host of a URL, lowercased, without userinfo or port.
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next()?;
     let host = host.rsplit('@').next()?;
@@ -404,25 +587,83 @@ fn host_of(url: &str) -> Option<String> {
 pub struct TreeSettings {
     /// Flag repositories with fewer stars than this.
     pub min_stars: u64,
+    /// `false` turns the low-stars signal off everywhere (`--no-low-stars`).
+    pub low_stars: bool,
+    /// Per-ecosystem `min_stars` (`perl: 0`), keyed by the ecosystem's name
+    /// in `--json` output. `0` turns the signal off for that ecosystem. Wins
+    /// over the built-in per-ecosystem defaults and over `min_stars`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub min_stars_by_ecosystem: std::collections::BTreeMap<String, u64>,
     /// Flag repositories created within this many days.
     pub recent_days: i64,
     /// Flag repositories with no push in this many days.
     pub stale_days: i64,
+    /// Flag a version published less than this many hours ago (release-age
+    /// cooldown). `harden` sets it from CB-DEP-AGE-001.
+    pub fresh_hours: i64,
+    /// Flag a package whose first release is younger than this many days.
+    /// `harden` sets it from CB-DEP-AGE-002.
+    pub newborn_days: i64,
 }
 
 impl Default for TreeSettings {
     fn default() -> Self {
         Self {
             min_stars: 20,
+            low_stars: true,
+            min_stars_by_ecosystem: Default::default(),
             recent_days: 30,
             stale_days: 365,
+            fresh_hours: 48,
+            newborn_days: 30,
         }
     }
 }
 
+impl TreeSettings {
+    /// The star count under which `eco`'s repos are flagged, or `None` when
+    /// the signal is off for it.
+    ///
+    /// Stars measure popularity, and popularity is relative to the ecosystem:
+    /// measured on real projects, a median CPAN dist's repo has 3 stars and 85%
+    /// sit under 20, where npm's median is in the thousands. One global bar made
+    /// the signal fire on most of a niche ecosystem, so these default lower.
+    pub fn min_stars_for(&self, eco: crate::model::Ecosystem) -> Option<u64> {
+        use crate::model::Ecosystem;
+        if !self.low_stars {
+            return None;
+        }
+        let min = match self.min_stars_by_ecosystem.get(eco.as_str()) {
+            Some(&m) => m,
+            None => match eco {
+                // Most dists have no GitHub home, and those that do are mirrors.
+                Ecosystem::Perl => 0,
+                // 3-4% of repos under 5 stars, 12-15% under 20.
+                Ecosystem::Elixir | Ecosystem::R | Ecosystem::Haskell | Ecosystem::Julia => {
+                    self.min_stars.min(5)
+                }
+                _ => self.min_stars,
+            },
+        };
+        (min > 0).then_some(min)
+    }
+}
+
 impl Settings {
-    /// Load `config.yml`, or defaults if it's absent.
+    /// Load `config.yml` (or defaults if it's absent), with this run's network
+    /// flags layered on top.
     pub fn load() -> Result<Self> {
+        Self::load_file().map(Self::with_cli_overrides)
+    }
+
+    fn with_cli_overrides(mut self) -> Self {
+        if let Some(o) = CLI_NETWORK.get() {
+            o.apply_to(&mut self.network);
+        }
+        self
+    }
+
+    fn load_file() -> Result<Self> {
         let Some(p) = config_path() else {
             return Ok(Self::default());
         };
@@ -431,7 +672,7 @@ impl Settings {
         }
         let raw =
             std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        serde_yaml::from_str(&raw).with_context(|| format!("parsing {}", p.display()))
+        crate::yaml::from_str(&raw).with_context(|| format!("parsing {}", p.display()))
     }
 
     /// [`Self::load`], but a malformed config **says so** instead of silently
@@ -457,7 +698,8 @@ impl Settings {
                     "warn: ignoring {where_} — {e:#}\n\
                      warn: continuing with defaults; any `network` overrides in it are NOT applied"
                 );
-                Self::default()
+                // The flags still hold: they were never in the broken file.
+                Self::default().with_cli_overrides()
             }
         }
     }
@@ -469,7 +711,12 @@ impl Settings {
         };
         std::fs::create_dir_all(&dir)?;
         let p = dir.join("config.yml");
-        let yaml = serde_yaml::to_string(self)?;
+        // `self.network` carries this run's `--proxy`/`--ca-cert`; persisting
+        // them would turn a one-off flag (perhaps with proxy credentials) into
+        // machine config. Write back the file's own network block instead.
+        let mut out = self.clone();
+        out.network = Self::load_file().map(|s| s.network).unwrap_or_default();
+        let yaml = crate::yaml::to_string(&out)?;
         std::fs::write(&p, format!("# postmortem configuration\n{yaml}"))?;
         restrict_perms(&p);
         Ok(())
@@ -701,7 +948,7 @@ mod tests {
     fn a_typo_in_an_endpoint_key_is_an_error_not_a_silent_default() {
         // The whole point of `deny_unknown_fields`: falling back to the public
         // registry would send internal package names to a public service.
-        let err = serde_yaml::from_str::<NetworkSettings>("endpoints:\n  npmm: https://x.test\n")
+        let err = crate::yaml::from_str::<NetworkSettings>("endpoints:\n  npmm: https://x.test\n")
             .unwrap_err()
             .to_string();
         assert!(
@@ -744,5 +991,157 @@ mod tests {
     fn an_empty_no_proxy_never_bypasses() {
         let a = NetworkSettings::default().agents(std::time::Duration::from_secs(1));
         assert!(!a.bypasses("anything.test"));
+    }
+
+    const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
+
+    #[test]
+    fn ca_cert_is_a_config_key() {
+        let net: NetworkSettings = crate::yaml::from_str("ca_cert: /etc/ssl/corp.pem\n").unwrap();
+        assert_eq!(net.ca_cert.as_deref(), Some(Path::new("/etc/ssl/corp.pem")));
+    }
+
+    #[test]
+    fn flags_override_the_file_and_no_proxy_adds_to_it() {
+        let mut net = NetworkSettings {
+            proxy: Some("http://file:1".into()),
+            no_proxy: vec!["file.corp".into()],
+            ca_cert: Some("/file.pem".into()),
+            ..Default::default()
+        };
+        NetworkOverrides {
+            proxy: Some("http://flag:2".into()),
+            no_proxy: vec!["flag.corp".into()],
+            ca_cert: None,
+        }
+        .apply_to(&mut net);
+        assert_eq!(net.proxy.as_deref(), Some("http://flag:2"));
+        assert_eq!(net.no_proxy, ["file.corp", "flag.corp"]);
+        // An absent flag leaves the file's value alone.
+        assert_eq!(net.ca_cert.as_deref(), Some(Path::new("/file.pem")));
+    }
+
+    #[test]
+    fn a_ca_file_without_a_certificate_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("pm-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, "not a certificate\n").unwrap();
+        assert!(load_ca(&junk).is_err());
+        assert!(load_ca(&dir.join("missing.pem")).is_err());
+        assert_eq!(load_ca(Path::new(TEST_CA)).unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A one-shot HTTPS server on 127.0.0.1 presenting the `localhost` leaf
+    /// signed by the test root. Returns the URL to fetch.
+    fn tls_server() -> String {
+        use rustls_pki_types::pem::PemObject;
+        use std::io::{Read, Write};
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/");
+        let certs = rustls_pki_types::CertificateDer::pem_file_iter(format!("{dir}localhost.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_file(format!("{dir}localhost.key")).unwrap();
+        let config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, sock);
+                let mut buf = [0u8; 1024];
+                // A failed handshake (the untrusted case) surfaces here.
+                if tls.read(&mut buf).is_ok() {
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+                    let _ = tls.flush();
+                }
+            }
+        });
+        format!("https://localhost:{port}/")
+    }
+
+    #[test]
+    fn ca_cert_makes_a_privately_signed_server_trusted() {
+        let url = tls_server();
+        let t = std::time::Duration::from_secs(5);
+
+        // Public roots only: the private root is unknown, the handshake fails.
+        let plain = NetworkSettings::default().agents(t);
+        assert!(plain.for_url(&url).get(&url).call().is_err());
+
+        // With the root configured, both agents trust it — the direct one too,
+        // since an internal mirror under `no_proxy` is the likeliest user.
+        let net = NetworkSettings {
+            ca_cert: Some(TEST_CA.into()),
+            no_proxy: vec!["localhost".into()],
+            ..Default::default()
+        };
+        let body = net.agents(t).for_url(&url).get(&url).call().unwrap().into_string().unwrap();
+        assert_eq!(body, "ok");
+        let body = net.apply(ureq::AgentBuilder::new()).build().get(&url).call().unwrap().into_string().unwrap();
+        assert_eq!(body, "ok");
+    }
+
+    #[test]
+    fn a_same_host_redirect_keeps_the_authorization_header() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.starts_with("get /old") {
+                    "HTTP/1.1 301 Moved\r\nlocation: /new\r\ncontent-length: 0\r\n\r\n".to_string()
+                } else {
+                    let auth = req.contains("authorization: bearer t");
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{}", auth as u8)
+                };
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/old");
+        let agents = NetworkSettings::default().agents(std::time::Duration::from_secs(5));
+        let body = agents.for_url(&url).get(&url).set("Authorization", "Bearer t").call().unwrap().into_string().unwrap();
+        assert_eq!(body, "1");
+    }
+
+    /// Both ways of building an agent name postmortem, and send no
+    /// `X-Mlab-Client`: the README promises no telemetry.
+    #[test]
+    fn every_agent_sends_the_postmortem_user_agent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // Answers with the request it received.
+            for mut sock in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let _ = write!(sock, "HTTP/1.1 200 OK\r\ncontent-length: {n}\r\nconnection: close\r\n\r\n");
+                let _ = sock.write_all(&buf[..n]);
+            }
+        });
+        let net = NetworkSettings { no_proxy: vec!["127.0.0.1".into()], ..Default::default() };
+        let agents = net.agents(std::time::Duration::from_secs(5));
+        let applied = net.apply(ureq::AgentBuilder::new()).build();
+        for agent in [&agents.proxied, &agents.direct, &applied] {
+            let req = agent.get(&url).call().unwrap().into_string().unwrap();
+            let expected = concat!("User-Agent: postmortem/", env!("CARGO_PKG_VERSION"), "\r\n");
+            assert!(req.contains(expected), "{req}");
+            assert!(!req.to_ascii_lowercase().contains("x-mlab-client"), "{req}");
+        }
     }
 }

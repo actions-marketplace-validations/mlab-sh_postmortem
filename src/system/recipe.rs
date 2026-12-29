@@ -25,10 +25,12 @@ pub(super) fn analyze_recipe(name: &str, code: &str, ext: &str) -> Vec<SysSignal
 
     // Piping a download straight into a shell/interpreter during install — the
     // clearest install-time remote-code-execution tell.
-    let pipe = regex::Regex::new(
-        r"(?i)(curl|wget|fetch)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh|ruby|python)",
-    )
-    .expect("static regex");
+    // Compiled once per run: this is called for every analyzed package.
+    static PIPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pipe = PIPE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(curl|wget|fetch)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh|ruby|python)")
+            .expect("static regex")
+    });
     if pipe.is_match(code) {
         sigs.push(SysSignal::new(
             "install-remote-exec (pipe to shell)",
@@ -66,7 +68,15 @@ fn stage_recipe(name: &str, code: &str, ext: &str) -> Option<std::path::PathBuf>
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let dir = std::env::temp_dir().join(format!("postmortem-recipe-{}-{safe}", std::process::id()));
+    // Unique per call, not per name: two packages staged concurrently under
+    // one name (brew's parallel reads, parallel tests) would otherwise share the
+    // directory, and the first to finish deletes it under the other's scan.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "postmortem-recipe-{}-{seq}-{safe}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(dir.join(format!("recipe.{ext}")), code).ok()?;
     Some(dir)

@@ -772,6 +772,143 @@ fn sarif_output_is_well_formed() {
     }
 }
 
+/// `postmortem <cmd> --json | jq` works without `-o -`, and leaves no file.
+#[test]
+fn a_redirected_report_goes_to_stdout() {
+    let cwd = std::env::temp_dir().join(format!("pm-stdout-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).unwrap();
+    let dir = fixture("clean-node");
+    let dir = dir.to_str().unwrap();
+    for args in [
+        &["scan", dir, "--json"][..],
+        &["scan", dir, "--sarif"],
+        &["tree", dir, "--json"],
+        &["tree", dir, "--gitlab"],
+        &["audit", dir, "--json"],
+        &["sbom", dir],
+        &["licenses", dir, "--json"],
+        &["why", "leftpad-clean", dir, "--json"],
+        &["diff", dir, dir, "--json"],
+        &["scripts", dir, "--json"],
+        &["harden", dir, "--json"],
+        &["hunt", "x@1.0.0", "--in", dir, "--json"],
+    ] {
+        let out = Command::new(bin())
+            .args(args)
+            .current_dir(&cwd)
+            .output()
+            .expect("postmortem binary did not run");
+        let parsed = serde_json::from_slice::<Value>(&out.stdout);
+        assert!(parsed.is_ok(), "{args:?}: stdout must be the report alone");
+    }
+    let left = std::fs::read_dir(&cwd).unwrap().count();
+    std::fs::remove_dir_all(&cwd).ok();
+    assert_eq!(left, 0, "no file is written");
+}
+
+/// `scan` and `tree` accepted `--webhook` and ignored it: they must deliver what `--json`
+/// writes, print nothing, keep the gate's exit code, and fail if undelivered.
+#[test]
+fn webhook_delivers_the_json_report() {
+    let stub = stub_advisory_api("{}");
+    let home = tmp_home("webhook");
+    let with = |cmd: &str, extra: &[&str]| {
+        Command::new(bin())
+            .arg(cmd)
+            .arg(fixture("malicious-node"))
+            .args(extra)
+            .env("HOME", &home)
+            .output()
+            .expect("postmortem binary did not run")
+    };
+    for (cmd, code) in [("scan", 1), ("tree", 0)] {
+        let json = with(cmd, &["--json", "-o", "-"]).stdout;
+        let out = with(cmd, &["--webhook", &stub.base]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // The printed report has a trailing newline.
+        let sent = format!("webhook: delivered {} bytes", json.len() - 1);
+        assert!(stderr.contains(&sent), "{cmd}: want {sent:?}, got: {stderr}");
+        assert!(out.stdout.is_empty(), "{cmd}");
+        assert_eq!(out.status.code(), Some(code), "{cmd}: the gate is unchanged");
+
+        let html = with(cmd, &["--html", "-o", "-", "--webhook", &stub.base]);
+        assert!(html.stdout.starts_with(b"<!doctype html>"), "{cmd}");
+        assert!(String::from_utf8_lossy(&html.stderr).contains(&sent), "{cmd}");
+    }
+
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    for cmd in ["scan", "tree"] {
+        assert_eq!(with(cmd, &["--webhook", &url]).status.code(), Some(2), "{cmd}");
+    }
+}
+
+/// A baseline silences what it holds, in the report and in the gate, and says so.
+#[test]
+fn scan_baseline_reports_only_new_findings() {
+    let dir = std::env::temp_dir().join(format!("pm-scanbase-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = fixture("malicious-node");
+    let project = project.to_str().unwrap();
+    let base = dir.join("base.json");
+    let base = base.to_str().unwrap();
+    let (exit, _) = run(&["scan", project, "--json", "-o", base]);
+    assert_eq!(exit, 1, "the fixture trips the gate");
+
+    let (exit, out) = run(&["scan", project, "--baseline", base]);
+    assert_eq!(exit, 0, "{out}");
+    assert!(out.contains("nothing new — "), "{out}");
+    let (_, report) = scan_json("malicious-node", &["--baseline", base]);
+    assert!(findings(&report).is_empty());
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already in the baseline")
+    );
+
+    // One finding taken out of the baseline is reported again.
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(base).unwrap()).unwrap();
+    let gone = v["findings"].as_array_mut().unwrap().remove(0);
+    std::fs::write(base, v.to_string()).unwrap();
+    let (_, report) = scan_json("malicious-node", &["--baseline", base]);
+    assert_eq!(findings(&report), &vec![gone]);
+
+    // A `tree --json` is not a scan baseline, and two projects cannot share one.
+    std::fs::write(base, r#"{"roots": []}"#).unwrap();
+    let (exit, out) = run(&["scan", project, "--baseline", base]);
+    assert_eq!(exit, 2);
+    assert!(out.contains("expected `scan --json` output"), "{out}");
+    let (exit, _) = run(&["scan", project, project, "--baseline", base]);
+    assert_eq!(exit, 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An empty `results` must say what was not read, from `scan` and from `tree`.
+#[test]
+fn sarif_carries_the_diagnostics() {
+    let dir = fixture("lock-dart");
+    let notes = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(args)
+            .args([dir.to_str().unwrap(), "--sarif", "-o", "-"])
+            .output()
+            .expect("postmortem binary did not run");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid sarif");
+        v["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+            .as_array()
+            .expect("notifications")
+            .iter()
+            .map(|n| (n["descriptor"]["id"].clone(), n["level"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let flat = ("postmortem.flat_graph".into(), "warning".into());
+    let unread = ("postmortem.code_not_scanned".into(), "warning".into());
+    assert_eq!(notes(&["scan"]), [flat.clone(), unread]);
+    assert_eq!(notes(&["tree"]), [flat]);
+}
+
 #[test]
 fn sarif_includes_enrich_url_when_flag_set() {
     let out = cmd()
@@ -793,52 +930,6 @@ fn sarif_includes_enrich_url_when_flag_set() {
         has_enrich,
         "expected at least one result with properties.enrichUrl"
     );
-}
-
-#[test]
-fn default_output_filename_when_no_dash_o() {
-    // Run in a fresh temp cwd so we can assert exactly one file was created.
-    let tmp = std::env::temp_dir().join(format!("postmortem-it-default-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    let out = cmd()
-        .arg(fixture("clean-node"))
-        .arg("--json")
-        .current_dir(&tmp)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // stdout must be empty — JSON should have gone to a file.
-    assert!(
-        out.stdout.is_empty(),
-        "stdout should be empty when defaulting to file"
-    );
-
-    // Stderr advertises the file path.
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("wrote") && stderr.contains("bytes to"));
-
-    // Exactly one file in the cwd, matching the timestamped pattern.
-    let entries: Vec<_> = std::fs::read_dir(&tmp).unwrap().flatten().collect();
-    assert_eq!(entries.len(), 1, "expected exactly one output file in cwd");
-    let fname = entries[0].file_name().into_string().unwrap();
-    assert!(
-        fname.starts_with("postmortem-report-[") && fname.ends_with("].json"),
-        "filename does not match expected pattern: {fname}"
-    );
-
-    // The file is valid JSON
-    let body = std::fs::read_to_string(entries[0].path()).unwrap();
-    let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["schema_version"], 3);
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -1045,6 +1136,56 @@ fn a_pinned_lockfile_resolves_its_parent_project() {
         t["roots"][0]["name"], "event-stream",
         "the graph still resolves"
     );
+}
+
+/// 1 is for a failed check. A mistyped path or a directory with nothing to read
+/// exits 2 from every command, and always says why.
+#[test]
+fn an_error_exits_2_with_a_message() {
+    let empty = std::env::temp_dir().join(format!("pm-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    let empty_s = empty.to_str().unwrap();
+    let missing = empty.join("nope");
+    let missing_s = missing.to_str().unwrap();
+    let good = fixture("clean-node");
+    let good = good.to_str().unwrap();
+
+    let mut runs = vec![
+        vec!["harden", missing_s],
+        vec!["scan", missing_s, good],
+        vec!["tree", missing_s, good],
+        vec!["hunt", "x@1.0.0", "--in", missing_s],
+    ];
+    for path in [missing_s, empty_s] {
+        for cmd in ["scan", "tree", "audit", "sbom", "licenses", "scripts", "fix"] {
+            runs.push(vec![cmd, path]);
+        }
+        runs.push(vec!["why", "x", path]);
+        runs.push(vec!["diff", path, path]);
+    }
+    let results: Vec<_> = runs
+        .iter()
+        .map(|args| (args, cmd_output(args)))
+        .collect();
+    std::fs::remove_dir_all(&empty).ok();
+    for (args, (exit, stderr)) in results {
+        assert_eq!(exit, 2, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("cannot resolve") || stderr.contains("no supported ecosystem"),
+            "{args:?} must say why: {stderr:?}"
+        );
+    }
+}
+
+fn cmd_output(args: &[&str]) -> (i32, String) {
+    let out = Command::new(bin())
+        .args(args)
+        .output()
+        .expect("postmortem binary did not run");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 #[test]
@@ -1877,6 +2018,56 @@ fn audit_json_carries_the_verdict_and_its_reason() {
     );
     assert_eq!(v["findings"]["critical"], 1);
     assert_eq!(v["dependencies"]["total"], 2);
+}
+
+/// No analyzer reads NuGet assemblies, and `lock-bun` has no `node_modules`:
+/// neither may come back "clean".
+#[test]
+fn unread_dependency_code_is_never_clean() {
+    for (name, eco) in [("lock-dotnet", "dotnet"), ("lock-bun", "node")] {
+        let (exit, report) = scan_json(name, &[]);
+        assert_eq!(exit, 0, "a diagnostic is not a finding");
+        let diag = report["diagnostics"]
+            .as_array()
+            .and_then(|ds| ds.iter().find(|d| d["kind"] == "code_not_scanned"))
+            .unwrap_or_else(|| panic!("{name}: no code_not_scanned diagnostic"));
+        assert_eq!(diag["ecosystem"], eco);
+
+        let (_, out) = run(&["scan", fixture(name).to_str().unwrap(), "--no-deps"]);
+        assert!(!out.contains("clean — "), "{out}");
+        let v = json_of(&["audit", fixture(name).to_str().unwrap()]);
+        assert_eq!(v["verdict"], "warn");
+        assert_eq!(v["code_not_scanned"][0], eco);
+    }
+    let clean = fixture("clean-node");
+    let (_, out) = run(&["scan", clean.to_str().unwrap(), "--skip-analyze"]);
+    assert!(!out.contains("clean — "), "{out}");
+    // Installed packages were read: still clean.
+    let (_, report) = scan_json("clean-node", &[]);
+    assert!(report["diagnostics"].is_null(), "{report}");
+    let v = json_of(&["audit", fixture("clean-node").to_str().unwrap()]);
+    assert_eq!(v["verdict"], "clean");
+}
+
+/// The project's own C# is read, in a scan keyed off the NuGet lockfile.
+#[test]
+fn dotnet_scan_reads_the_projects_csharp() {
+    let dir = std::env::temp_dir().join(format!("pm-csharp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        fixture("lock-dotnet").join("packages.lock.json"),
+        dir.join("packages.lock.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Loader.cs"),
+        "var c = new WebClient();\nvar b = Convert.FromBase64String(c.DownloadString(u));\nAssembly.Load(b);\n",
+    )
+    .unwrap();
+    let v = json_of(&["scan", dir.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(has_finding(&v, "<project>", "sensitive_api"), "{v}");
+    assert!(has_finding(&v, "<project>", "obfuscation"), "{v}");
 }
 
 #[test]
@@ -2868,4 +3059,105 @@ fn no_test_reaches_the_real_network() {
          mark them `{OPT_OUT}` if they provably issue no request.",
         offenders.join("\n  ")
     );
+}
+
+#[test]
+fn a_closed_stdout_pipe_ends_quietly_not_in_a_panic() {
+    // `postmortem tree --json -o - | head`: the reader is gone before the
+    // first write. Dropping the read end right after spawn makes that certain.
+    let mut child = Command::new(bin())
+        .args(["tree", "--json", "-o", "-", "--no-progress"])
+        .arg(fixture("malicious-node"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("ran");
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("waited");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+// ---------- lockfiles written by the real package managers ----------
+
+/// `(name@version, direct)` nodes and `parent -> child` edges.
+type Graph = (Vec<(String, bool)>, Vec<(String, String)>);
+
+/// Every node and edge of a tree.
+fn graph(report: &Value) -> Graph {
+    fn walk(nodes: &Value, parent: Option<&str>, n: &mut Vec<(String, bool)>, e: &mut Vec<(String, String)>) {
+        for c in nodes.as_array().into_iter().flatten() {
+            let id = format!("{}@{}", c["name"].as_str().unwrap(), c["version"].as_str().unwrap());
+            n.push((id.clone(), c["direct"].as_bool().unwrap()));
+            if let Some(p) = parent {
+                e.push((p.to_string(), id.clone()));
+            }
+            walk(&c["children"], Some(&id), n, e);
+        }
+    }
+    let (mut n, mut e) = (Vec::new(), Vec::new());
+    walk(&report["roots"], None, &mut n, &mut e);
+    n.sort();
+    n.dedup();
+    e.sort();
+    e.dedup();
+    (n, e)
+}
+
+#[test]
+fn real_lockfiles_match_their_package_managers() {
+    // Generated in Docker by the tools themselves (bun 1.4, deno 2.9, dart
+    // 3.13, mix 1.20, dotnet 9, swift 6.4, conan 2.33, julia 1.13, carton,
+    // conda-lock 4, cabal 3.16, renv 1.3), and checked against each tool's
+    // own view of the resolved set (`bun pm ls --all`, `mix deps.tree`,
+    // `Pkg.status`, ...). A format change in a new release shows up here.
+    // (fixture, nodes, direct, edges)
+    let expected = [
+        ("lock-bun", 74, 6, 127),
+        ("lock-bun-workspace", 4, 3, 1),
+        ("lock-conan", 6, 5, 0),
+        ("lock-conda", 56, 6, 105),
+        ("lock-dart", 50, 5, 0),
+        ("lock-deno", 84, 5, 145),
+        ("lock-dotnet", 11, 4, 9),
+        ("lock-dotnet-cpm", 16, 3, 28),
+        ("lock-elixir", 19, 5, 25),
+        ("lock-haskell", 79, 6, 0),
+        ("lock-julia", 9, 4, 6),
+        ("lock-perl", 7, 4, 3),
+        ("lock-r", 20, 0, 8),
+        ("lock-swift", 6, 4, 0),
+    ];
+    let mut wrong = Vec::new();
+    for (name, nodes, direct, edges) in expected {
+        let (_, report) = tree_json(name, &["--no-progress"]);
+        let (n, e) = graph(&report);
+        let got = (n.len(), n.iter().filter(|(_, d)| *d).count(), e.len());
+        if got != (nodes, direct, edges) {
+            wrong.push(format!("{name}: got {got:?}, want {:?}", (nodes, direct, edges)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn real_lockfiles_keep_the_details_that_were_once_wrong() {
+    let node = |f: &str, id: &str| {
+        let (_, r) = tree_json(f, &["--no-progress"]);
+        graph(&r).0.into_iter().find(|(n, _)| n == id).map(|(_, d)| d)
+    };
+    let edge = |f: &str, p: &str, c: &str| {
+        let (_, r) = tree_json(f, &["--no-progress"]);
+        graph(&r).1.contains(&(p.to_string(), c.to_string()))
+    };
+    // renv >= 1.1 writes DESCRIPTION fields, not `Requirements`.
+    assert!(edge("lock-r", "mgcv@1.9-4", "nlme@3.1-169"));
+    assert!(edge("lock-r", "nlme@3.1-169", "lattice@0.22-9"));
+    // Julia >= 1.11 versions its stdlibs: still not registry packages.
+    assert_eq!(node("lock-julia", "Dates@1.11.0"), None);
+    // cpanfile one-line phase block: `on 'test' => sub { requires ...; }`.
+    assert_eq!(node("lock-perl", "Test-Deep@1.205"), Some(true));
+    // Conan `test_requires` / `tool_requires` are direct; spdlog's fmt is not.
+    assert_eq!(node("lock-conan", "gtest@1.15.0"), Some(true));
+    assert_eq!(node("lock-conan", "fmt@10.2.1"), Some(false));
 }

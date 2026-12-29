@@ -10,7 +10,8 @@ use crate::model::{DepRef, Dependency, Ecosystem};
 /// The registry endpoint that carries `dep`'s source-repo metadata. `None` for
 /// ecosystems resolved without a registry call (Go, whose module path is the
 /// repo). One endpoint per ecosystem:
-/// - **npm** (Node): the immutable version manifest.
+/// - **npm** (Node): the immutable version manifest. The resolver reads the
+///   same entry out of the packument instead (see `registry_record`).
 /// - **PyPI** (Python): the project JSON (`project_urls` + `home_page`).
 /// - **crates.io** (Rust): the crate record (`repository`).
 /// - **RubyGems** (Ruby): the gem JSON (`source_code_uri` / `homepage_uri`).
@@ -37,12 +38,60 @@ pub(super) fn registry_url(dep: &Dependency, ep: &crate::settings::Endpoints) ->
             urlencode(&dep.name),
             urlencode(&dep.version),
         ),
+        Ecosystem::Dotnet => format!(
+            "{}/v3/systems/nuget/packages/{}/versions/{}",
+            ep.deps_dev(),
+            urlencode(&dep.name),
+            urlencode(&dep.version),
+        ),
+        // Trunk redirects to the version's podspec JSON. A subspec
+        // (`Firebase/Core`) is described by its pod's spec.
+        Ecosystem::Cocoapods => format!(
+            "{}/api/v1/pods/{}/specs/{}",
+            ep.cocoapods(),
+            urlencode(dep.name.split('/').next().unwrap_or(&dep.name)),
+            urlencode(&dep.version),
+        ),
+        Ecosystem::R => format!("{}/{}/{}", ep.crandb(), dep.name, urlencode(&dep.version)),
+        // `@std/fs` -> /scopes/std/packages/fs.
+        Ecosystem::Jsr => {
+            let (scope, name) = dep.name.strip_prefix('@')?.split_once('/')?;
+            format!("{}/scopes/{scope}/packages/{name}", ep.jsr())
+        }
+        // The latest release's document; a module name (cpanfile without a
+        // snapshot) is tried as its distribution's (`Moo::Role` -> `Moo-Role`).
+        Ecosystem::Perl => format!("{}/v1/release/{}", ep.metacpan(), dep.name.replace("::", "-")),
+        // The port's own manifest on the default registry's master: its
+        // `homepage` and SPDX `license` (the current port's, not the baseline's).
+        Ecosystem::Vcpkg => format!(
+            "{}/microsoft/vcpkg/master/ports/{}/vcpkg.json",
+            ep.github_raw(),
+            dep.name
+        ),
+        // A private organisation's package (`org/pkg`) is not on the public API.
+        Ecosystem::Elixir if dep.name.contains('/') => return None,
+        // The package document: releases carry no license or links. Both are
+        // therefore the latest release's.
+        Ecosystem::Elixir => format!("{}/api/packages/{}", ep.hex(), dep.name),
+        Ecosystem::Dart => format!(
+            "{}/api/packages/{}/versions/{}",
+            ep.pub_dev(),
+            dep.name,
+            urlencode(&dep.version),
+        ),
         // Homebrew: the formula JSON carries `homepage` (often a GitHub repo).
         // The name can contain `@` (`openssl@3`); the API path takes it verbatim.
         Ecosystem::Brew => format!("{}/api/formula/{}.json", ep.brew(), dep.name),
         // Go's module path and Pacman's package URL resolve without a registry
-        // call (repo parsed from the name / `resolved_url`).
+        // call (repo parsed from the name / `resolved_url`). Conan's recipe,
+        // Hackage's .cabal and Julia's registry entry are text, read by the
+        // resolver itself.
         Ecosystem::Go
+        | Ecosystem::Swift
+        | Ecosystem::Conan
+        | Ecosystem::Haskell
+        | Ecosystem::Julia
+        | Ecosystem::Conda
         | Ecosystem::Pacman
         | Ecosystem::Apt
         | Ecosystem::Dnf
@@ -76,6 +125,14 @@ pub(super) fn registry_url_fallback(
     Some(match dep.ecosystem {
         Ecosystem::Python => format!("{}/pypi/{}/json", ep.pypi(), dep.name),
         Ecosystem::Ruby => format!("{}/api/v1/gems/{}.json", ep.rubygems(), dep.name),
+        // Clojure libraries mostly live on Clojars alone, which deps.dev does
+        // not index. Its artifact document is the latest release's. Only for
+        // a project.clj dependency: any other coordinate is not Clojars' to
+        // describe, and a private one must not be sent there.
+        Ecosystem::Java if dep.resolved_url.as_deref() == Some(crate::parsers::lein::CLOJARS_REPO) => {
+            let (group, artifact) = dep.name.split_once(':')?;
+            format!("{}/api/artifacts/{group}/{artifact}", ep.clojars())
+        }
         _ => return None,
     })
 }
@@ -110,30 +167,8 @@ pub(super) fn raw_licenses_from(dep: &Dependency, v: &serde_json::Value) -> Vec<
             })
             .unwrap_or_default()
     };
-    /// npm values may be a bare string or a `{type, url}` object.
-    fn as_text(v: &serde_json::Value) -> Option<String> {
-        v.as_str()
-            .map(String::from)
-            .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
-    }
-
     match dep.ecosystem {
-        // The versioned manifest. `license` is usually an SPDX string; ancient
-        // packages used `{type: ...}` or a `licenses` array.
-        Ecosystem::Node => {
-            if let Some(l) = v.get("license") {
-                if let Some(t) = as_text(l) {
-                    return vec![t];
-                }
-                if let Some(a) = l.as_array() {
-                    return a.iter().filter_map(as_text).collect();
-                }
-            }
-            v.get("licenses")
-                .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(as_text).collect())
-                .unwrap_or_default()
-        }
+        Ecosystem::Node => npm_licenses(v.get("license"), v.get("licenses")),
         // PyPI's `license` is hand-written prose. PEP 639 added the SPDX-valued
         // `license_expression`, still empty for most projects, so offer it first,
         // then the free text, then the trove classifiers — whose last segment is
@@ -181,11 +216,50 @@ pub(super) fn raw_licenses_from(dep: &Dependency, v: &serde_json::Value) -> Vec<
                 .map(|ver| arr_at(ver, "license"))
                 .unwrap_or_default()
         }
+        // Clojars: `licenses` is `[{name, url}]`.
+        Ecosystem::Java if v.get("jar_name").is_some() => v
+            .get("licenses")
+            .and_then(|l| l.as_array())
+            .map(|a| a.iter().filter_map(|l| str_at(l, "name")).collect())
+            .unwrap_or_default(),
         // deps.dev is already version-pinned and returns SPDX identifiers.
-        Ecosystem::Java | Ecosystem::Go => arr_at(v, "licenses"),
+        Ecosystem::Java | Ecosystem::Dotnet | Ecosystem::Go => arr_at(v, "licenses"),
+        Ecosystem::Elixir => v.get("meta").map(|m| arr_at(m, "licenses")).unwrap_or_default(),
+        Ecosystem::Vcpkg => str_at(v, "license").into_iter().collect(),
+        Ecosystem::R => str_at(v, "License").into_iter().collect(),
+        Ecosystem::Perl => arr_at(v, "license"),
+        // A podspec's `license` is `"MIT"` or `{"type": "MIT", "file": ...}`.
+        Ecosystem::Cocoapods => npm_licenses(v.get("license"), None),
         // OS packages: licensing is a distro concern, not resolved here.
         _ => Vec::new(),
     }
+}
+
+/// An npm version's raw licenses, from its `license` and `licenses` fields.
+/// `license` is usually an SPDX string; ancient packages used `{type: ...}` or
+/// a `licenses` array.
+pub(super) fn npm_licenses(
+    license: Option<&serde_json::Value>,
+    licenses: Option<&serde_json::Value>,
+) -> Vec<String> {
+    /// npm values may be a bare string or a `{type, url}` object.
+    fn as_text(v: &serde_json::Value) -> Option<String> {
+        v.as_str()
+            .map(String::from)
+            .or_else(|| v.get("type").and_then(|t| t.as_str()).map(String::from))
+    }
+    if let Some(l) = license {
+        if let Some(t) = as_text(l) {
+            return vec![t];
+        }
+        if let Some(a) = l.as_array() {
+            return a.iter().filter_map(as_text).collect();
+        }
+    }
+    licenses
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(as_text).collect())
+        .unwrap_or_default()
 }
 
 /// Candidate repo URLs from a registry manifest, in priority order. `repo_for`
@@ -236,7 +310,14 @@ pub(super) fn repo_candidates(eco: Ecosystem, v: &serde_json::Value) -> Vec<Stri
             .and_then(|p| s(p, "repository"))
             .into_iter()
             .collect(),
-        Ecosystem::Java => v
+        Ecosystem::Java if v.get("jar_name").is_some() => [
+            v.get("scm").and_then(|scm| s(scm, "url")),
+            s(v, "homepage"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        Ecosystem::Java | Ecosystem::Dotnet => v
             .get("links")
             .and_then(|l| l.as_array())
             .map(|links| {
@@ -267,8 +348,77 @@ pub(super) fn repo_candidates(eco: Ecosystem, v: &serde_json::Value) -> Vec<Stri
         .into_iter()
         .flatten()
         .collect(),
+        Ecosystem::Vcpkg => s(v, "homepage").into_iter().collect(),
+        Ecosystem::Jsr => v
+            .get("githubRepository")
+            .and_then(|g| Some(format!("https://github.com/{}/{}", s(g, "owner")?, s(g, "name")?)))
+            .into_iter()
+            .collect(),
+        // `URL` is a comma-separated list; `BugReports` is usually the repo's
+        // issue tracker.
+        Ecosystem::R => s(v, "URL")
+            .into_iter()
+            .flat_map(|u| {
+                u.split([',', ' ', '\n'])
+                    .filter(|x| !x.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .chain(s(v, "BugReports"))
+            .collect(),
+        Ecosystem::Perl => v
+            .get("resources")
+            .map(|r| {
+                let repo = r.get("repository");
+                [
+                    repo.and_then(|x| s(x, "web")),
+                    repo.and_then(|x| s(x, "url")),
+                    s(r, "homepage"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            })
+            .unwrap_or_default(),
+        // `meta.links` is free-form (`{"GitHub": url, "Docs": url}`): the
+        // repo-looking labels first, then any link that parses as a repo.
+        Ecosystem::Elixir => v
+            .get("meta")
+            .and_then(|m| m.get("links"))
+            .and_then(|l| l.as_object())
+            .map(|links| {
+                let mut out: Vec<(bool, String)> = links
+                    .iter()
+                    .filter_map(|(k, u)| {
+                        let k = k.to_lowercase();
+                        let repo = ["github", "gitlab", "codeberg", "source", "repo"]
+                            .iter()
+                            .any(|w| k.contains(w));
+                        Some((!repo, u.as_str()?.to_string()))
+                    })
+                    .collect();
+                out.sort_by_key(|(rank, _)| *rank);
+                out.into_iter().map(|(_, u)| u).collect()
+            })
+            .unwrap_or_default(),
+        Ecosystem::Dart => v
+            .get("pubspec")
+            .map(|p| [s(p, "repository"), s(p, "homepage")].into_iter().flatten().collect())
+            .unwrap_or_default(),
+        Ecosystem::Cocoapods => [
+            v.get("source").and_then(|src| s(src, "git")),
+            s(v, "homepage"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         // Resolved directly from the name / resolved_url, never via a registry.
         Ecosystem::Go
+        | Ecosystem::Swift
+        | Ecosystem::Conan
+        | Ecosystem::Haskell
+        | Ecosystem::Julia
+        | Ecosystem::Conda
         | Ecosystem::Pacman
         | Ecosystem::Apt
         | Ecosystem::Dnf
@@ -342,6 +492,29 @@ pub fn apply_licenses(deps: &mut [Dependency], resolutions: &HashMap<DepRef, Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clojars_fallback_only_for_project_clj_deps() {
+        let ep = crate::settings::Endpoints::default();
+        let mut dep = Dependency {
+            name: "com.acme.internal:secret-lib".into(),
+            version: "1.0".into(),
+            ecosystem: Ecosystem::Java,
+            direct: true,
+            scope: Default::default(),
+            licenses: Vec::new(),
+            license_source: Default::default(),
+            resolved_url: None,
+            integrity: None,
+            parents: Vec::new(),
+        };
+        assert_eq!(registry_url_fallback(&dep, &ep), None, "a Maven/Gradle/sbt coordinate");
+        dep.resolved_url = Some(crate::parsers::lein::CLOJARS_REPO.into());
+        assert_eq!(
+            registry_url_fallback(&dep, &ep).as_deref(),
+            Some("https://clojars.org/api/artifacts/com.acme.internal/secret-lib")
+        );
+    }
 
     #[test]
     fn normalize_languages_percentages_and_other() {

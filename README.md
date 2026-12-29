@@ -14,26 +14,38 @@
 </p>
 
 ---
+[![Postmortem vulnerabilities](https://vuln.mlab.sh/badge/sbom/647d1b7df648c9390b1507a892607df7.svg?style=detailed)](https://vuln.mlab.sh/badge/sbom/647d1b7df648c9390b1507a892607df7)
 
 Modern software is mostly other people's code. postmortem inspects that code the
 way an attacker's payload actually reaches you: through install hooks, typosquats,
 hijacked maintainer accounts, and freshly-transferred repos. It reads your
-lockfiles across seven language ecosystems, reconstructs the full dependency
+lockfiles across twenty language ecosystems, reconstructs the full dependency
 graph, and flags what real compromises look like.
 
 ## Why postmortem
 
 * **Fits behind a corporate proxy.** A `network` block in `~/.postmortem/config.yml`
-  sets the proxy, its `no_proxy` exemptions, and a base-URL override for every
-  service — internal mirrors, GitHub Enterprise, a self-hosted GitLab. A typo in
+  sets the proxy, its `no_proxy` exemptions, a corporate root CA (`ca_cert`), and
+  a base-URL override for every service (or per run: `--proxy`, `--no-proxy`,
+  `--ca-cert`) — internal mirrors, GitHub Enterprise, a self-hosted GitLab. A typo in
   a key is an error, never a silent fallback to the public registry.
-* **No telemetry.** postmortem never phones home. It reaches the network only on
-  the paths that need it — `--online` reputation and `--vulns` / `system --vulns`
-  advisory lookups — and even then only sends the package coordinates being
-  queried.
+* **No telemetry.** postmortem never phones home. It is offline by default, and
+  this is everything that reaches the network, only when you ask for it:
+  * `--online`, `ghost` and `timeline` query the package registries and the
+    source hosts about the packages concerned.
+  * `--vulns` and `fix` look advisories up on `vuln.mlab.sh`. **Most lockfiles are
+    uploaded whole**, private package names and registry URLs included; the
+    others are sent as package names and versions
+    ([which ones](https://github.com/mlab-sh/postmortem/wiki/Tree)).
+  * `diff <PR URL>` reads the pull request from GitHub, `system inspect --deep`
+    clones sources, and `--image` pulls an image you do not have locally.
+  * `--webhook <URL>` posts the report to the collector you name.
+
+  Those requests carry `User-Agent: postmortem/<version>`, which names the tool,
+  never you or your machine.
 * **Finds attacks, not just CVEs.** Malicious install scripts, obfuscated
-  payloads, embedded IOCs (IPs, domains, wallets), typosquats across six
-  ecosystems (npm, PyPI, crates.io, RubyGems, Packagist, Go — offline, each
+  payloads, embedded IOCs (IPs, domains, wallets), typosquats across seven
+  ecosystems (npm, PyPI, crates.io, RubyGems, Packagist, Go, Maven — offline, each
   against its own corpus), and provenance
   anomalies (new publisher, dormant release, an install script that appeared out
   of nowhere).
@@ -72,8 +84,8 @@ graph, and flags what real compromises look like.
   count, score and CVE tally. Scope is computed by reachability, not by what a
   manifest happens to list — so a package your application also uses is never
   dropped, however deep the dev tree it also appears in.
-* **Honest.** A flat or unparseable graph raises a diagnostic, so `0 findings` is
-  never mistaken for "clean" — and an `--omit` that removed packages says so, in
+* **Honest.** A flat or unparseable graph, or dependency code that could not be
+  read, raises a diagnostic, so `0 findings` is never mistaken for "clean" — and an `--omit` that removed packages says so, in
   the terminal and in the JSON.
 
 ## Quick start
@@ -91,6 +103,7 @@ postmortem why left-pad .               # why is this package installed?
 postmortem why left-pad . --blast       # if it were compromised, what breaks?
 postmortem timeline event-stream        # when did this package change hands?
 postmortem scripts .                    # what runs code when I install?
+postmortem harden . --level hardened    # is the project set up to keep attacks out? (CIRSEC)
 postmortem hook install                 # scan staged lockfile changes
 postmortem diff <github-pr-url> --online # what does this PR pull in, and is it safe?
 postmortem sbom . -o sbom.json          # export a CycloneDX 1.5 SBOM
@@ -136,6 +149,17 @@ The signing key fingerprint is `717894BC C0E057E4 F9BBF3CA C0E287DD 9609A065` �
 with `gpg --show-keys --with-fingerprint /etc/apt/keyrings/postmortem.asc` before trusting
 the repository.
 
+**dnf / zypper** (Fedora, RHEL, Rocky, Alma, openSUSE)
+
+```bash
+sudo curl -fsSL https://pkg.mlab.sh/rpm/mlab.repo -o /etc/yum.repos.d/mlab.repo
+sudo dnf install postmortem
+```
+
+Same signing key as apt: dnf asks you to confirm fingerprint
+`717894BC C0E057E4 F9BBF3CA C0E287DD 9609A065` on first install. On openSUSE, use
+`sudo zypper addrepo https://pkg.mlab.sh/rpm/mlab.repo && sudo zypper install postmortem`.
+
 **Prebuilt binary** (macOS, Linux and Windows, arm64 and x86_64): grab a tarball
 — or a zip on Windows — from the
 [releases page](https://github.com/mlab-sh/postmortem/releases).
@@ -160,15 +184,19 @@ cd postmortem && cargo build --release
 | [`diff`](https://github.com/mlab-sh/postmortem/wiki/Diff) | Compare two project states — or a GitHub PR by URL — and assess what the change introduces. |
 | [`sbom`](https://github.com/mlab-sh/postmortem/wiki/Sbom) | Export the resolved dependency graph as a CycloneDX 1.5 SBOM. |
 | [`system`](https://github.com/mlab-sh/postmortem/wiki/System) | Audit your machine's OS package managers — Linux, macOS and [Windows](https://github.com/mlab-sh/postmortem/wiki/Windows) — and deep-inspect any package's real source. |
+| [`harden`](https://github.com/mlab-sh/postmortem/wiki/Harden) | Evaluate how the project consumes dependencies against the CIRSEC baseline: release-age gates, frozen installs, install scripts, registries, CI. |
 | [`scripts`](https://github.com/mlab-sh/postmortem/wiki/Install-Time) | Which dependencies execute code at install time, whether each is approved, and what its script does. |
 | [`hook`](https://github.com/mlab-sh/postmortem/wiki/Install-Time) | Git pre-commit hook for staged dependency changes. |
 | [`timeline`](https://github.com/mlab-sh/postmortem/wiki/Timeline) | Lay a package's release history out in order: handovers, install scripts, repository moves. |
+| [`hunt`](https://github.com/mlab-sh/postmortem/wiki/Hunt) | An attack just dropped: which of your projects pinned it — now or at any point in git history — and from when to when. |
+| [`ghost`](https://github.com/mlab-sh/postmortem/wiki/Ghost) | Diff each npm dependency's published tarball against the commit it was published from — code nobody could have reviewed. |
 | [`ci`](https://github.com/mlab-sh/postmortem/wiki/CI-Templates) | Print a ready-to-commit pipeline for GitLab CI, Azure DevOps, Jenkins or GitHub Actions. |
 | [`allowlist`](https://github.com/mlab-sh/postmortem/wiki/Allowlist) | Every suppression the project declares, with how long each has left to run. |
 | [`cache`](https://github.com/mlab-sh/postmortem/wiki/Cache) | Manage the local cache used by the online paths. |
 
-**Ecosystems:** Node (npm / pnpm / yarn), Python, Rust, Ruby, PHP, Go, and
-Java / Kotlin. Source-code scanning additionally covers C, C++, and Perl.
+**Ecosystems:** Node (npm / pnpm / yarn / Bun), Deno, Python, Conda, Rust, Ruby, PHP, Go, and
+Java / Kotlin / Scala / Clojure, .NET (NuGet), Swift / iOS (CocoaPods, SwiftPM), Dart / Flutter, Elixir / Erlang (Hex), C / C++ (Conan, vcpkg), Haskell, R, Perl, Julia. Source-code scanning additionally
+covers C, C++, and Perl.
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 

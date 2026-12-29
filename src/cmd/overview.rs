@@ -8,7 +8,7 @@
 /// Grouped by the question each command answers rather than listed flat: at
 /// sixteen commands an alphabetical list tells you nothing about where to start.
 pub(crate) fn print_overview() {
-    use owo_colors::OwoColorize;
+    use crate::color::Paint;
 
     /// One command row, padded before colouring — ANSI escapes count toward a
     /// format width, so `{:<9}` on a coloured string misaligns the column.
@@ -27,7 +27,8 @@ pub(crate) fn print_overview() {
     );
     println!(
         "{}",
-        "No telemetry. Offline unless you pass --online or --vulns.".dimmed()
+        "No telemetry. Offline by default: --online, --vulns, --webhook, fix, ghost,\ntimeline and PR diffs use the network."
+            .dimmed()
     );
     println!();
     println!("{}", "USAGE".bold());
@@ -46,6 +47,13 @@ pub(crate) fn print_overview() {
     cmd(
         "system",
         "your machine's OS packages (brew, apt, dnf, pacman, nix, apk)",
+    );
+    cmd(
+        "harden",
+        &format!(
+            "how the project consumes deps, vs the CIRSEC baseline {}",
+            "(harden info)".dimmed()
+        ),
     );
 
     println!("\n{}", "UNDERSTAND ONE THING".bold());
@@ -68,6 +76,14 @@ pub(crate) fn print_overview() {
         ),
     );
     cmd("scripts", "which dependencies execute code at install time");
+    cmd(
+        "hunt",
+        "an attack dropped: which projects pinned it, and from when to when",
+    );
+    cmd(
+        "ghost",
+        "code in the npm tarball that its source repo never had",
+    );
 
     println!("\n{}", "DECIDE AND ACT".bold());
     cmd("fix", "the minimum upgrade that clears the known CVEs");
@@ -97,11 +113,15 @@ pub(crate) fn print_overview() {
     println!("\n{}", "ECOSYSTEMS".bold());
     println!(
         "  {}",
-        "node · python · rust · ruby · php · go · java".dimmed()
+        "node · deno · python · rust · ruby · php · go · java · .net · cocoapods".dimmed()
     );
     println!(
         "  {}",
-        "and your machine: brew · pacman · apt · dnf · nix · apk".dimmed()
+        "swift · dart · elixir · conan · vcpkg · conda · haskell · r · perl · julia".dimmed()
+    );
+    println!(
+        "  {}",
+        "and your machine: brew · pacman · apt · dnf · nix · apk · windows".dimmed()
     );
 
     println!("\n{}", "EXAMPLES".bold());
@@ -115,6 +135,8 @@ pub(crate) fn print_overview() {
     );
     ex("postmortem fix .", "# how to clear the CVEs");
     ex("postmortem scripts .", "# what runs on install");
+    ex("postmortem ghost . --all", "# published ≠ reviewed?");
+    ex("postmortem hunt keyv@5.5.1 --in ~/code", "# were we exposed, and when");
     ex(
         "postmortem diff <github-pr-url> --online",
         "# what does this PR pull in",

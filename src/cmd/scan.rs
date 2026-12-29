@@ -1,7 +1,7 @@
 //! `postmortem scan` — static analysis of dependency code.
 
 use crate::cmd::common::{self, detect_and_parse};
-use crate::{analyze, cli, config, detect, enrich, gochi, model, report, ui};
+use crate::{analyze, baseline, cli, config, detect, enrich, gochi, model, report, ui};
 
 use anyhow::Result;
 
@@ -11,16 +11,22 @@ use std::path::{Path, PathBuf};
 /// supported ecosystem was found at any path, 1 if any scan tripped the severity
 /// gate, else 0.
 pub(crate) fn run_scan(args: cli::ScanArgs) -> Result<()> {
-    if args.paths.len() > 1 && !matches!(args.format(), cli::Format::Terminal) {
+    if args.paths.len() > 1
+        && (args.webhook.is_some() || !matches!(args.format(), cli::Format::Terminal))
+    {
         anyhow::bail!(
-            "machine formats (--json/--html/--sarif) support a single path; got {}",
+            "machine formats (--json/--html/--sarif/--webhook) support a single path; got {}",
             args.paths.len()
         );
     }
 
+    if args.baseline.is_some() && args.paths.len() > 1 {
+        anyhow::bail!("--baseline supports a single path; got {}", args.paths.len());
+    }
     let ui = ui::Ui::new(!args.no_progress);
     let mut any_detected = false;
     let mut gate_tripped = false;
+    let mut unresolved = false;
 
     // An image is a single target and conflicts with paths, so it is handled
     // before the loop rather than inside it.
@@ -59,6 +65,8 @@ pub(crate) fn run_scan(args: cli::ScanArgs) -> Result<()> {
             Ok(r) => r,
             Err(e) => {
                 ui.note(format!("cannot resolve path {}: {e}", path.display()));
+                // As in `tree`: a mistyped path next to a good one must not pass.
+                unresolved = true;
                 continue;
             }
         };
@@ -74,7 +82,7 @@ pub(crate) fn run_scan(args: cli::ScanArgs) -> Result<()> {
         }
     }
 
-    if !any_detected {
+    if !any_detected || unresolved {
         std::process::exit(2);
     }
     std::process::exit(if gate_tripped { 1 } else { 0 });
@@ -122,7 +130,7 @@ fn scan_path(target: &Path, args: &cli::ScanArgs, ui: &ui::Ui) -> Result<Option<
 fn scan_parsed(
     detected: &[detect::Detected],
     deps: Vec<model::Dependency>,
-    diagnostics: Vec<model::Diagnostic>,
+    mut diagnostics: Vec<model::Diagnostic>,
     // `extra` is what the caller already has: for an image, the findings from
     // what it declares about itself. They go through the same suppression and
     // severity gate as everything else.
@@ -133,6 +141,8 @@ fn scan_parsed(
     args: &cli::ScanArgs,
     ui: &ui::Ui,
 ) -> Result<bool> {
+    // Before the scan: a baseline that cannot be read must not cost one.
+    let baseline = args.baseline.as_deref().map(baseline::Baseline::load).transpose()?;
     // Resolve the config: explicit --config wins; otherwise auto-load <root>/postmortem.conf
     // unless --no-config is set.
     let cfg_path = if args.no_config {
@@ -163,11 +173,12 @@ fn scan_parsed(
     let mut raw_findings = if args.skip_analyze {
         Vec::new()
     } else {
+        diagnostics.extend(analyze::code_not_scanned(detected, &deps));
         let f = analyze::run_all(detected, &deps, ui);
         analyze::drop_test_iocs(f, args.allow_test_files, content_root)
     };
     raw_findings.extend(extra);
-    let applied = config.apply(raw_findings, chrono::Local::now().date_naive());
+    let applied = config.apply(raw_findings, jiff::ZonedDateTime::now().date());
     let mut findings = applied.findings;
     if applied.suppressed > 0 {
         ui.note(format!(
@@ -179,6 +190,15 @@ fn scan_parsed(
     // off-TTY, and an exception nobody renewed must be visible in CI too.
     for e in &applied.expired {
         eprintln!("warn: ignore rule no longer applies — {e}");
+    }
+    let known = baseline.map_or(0, |b| b.retain_new(&mut findings, label));
+    if known > 0 {
+        // In the report itself, so that a filtered one never passes for whole.
+        diagnostics.push(model::Diagnostic {
+            ecosystem: "*".into(),
+            kind: model::DIAG_INFO.into(),
+            message: format!("{known} finding(s) already in the baseline are not shown"),
+        });
     }
     if args.enrich {
         let enrich_phase = ui.phase("enriching findings");
@@ -197,9 +217,11 @@ fn scan_parsed(
         findings,
     };
     match args.format() {
+        // The webhook replaces the terminal report, as in every other command.
+        cli::Format::Terminal if args.webhook.is_some() => {}
         cli::Format::Terminal => {
-            report::terminal::render(&report, !args.no_deps);
-            let (mood, msg) = scan_verdict(&report.findings);
+            report::terminal::render(&report, !args.no_deps, args.details);
+            let (mood, msg) = scan_verdict(&report, args.skip_analyze, known);
             gochi::say(mood, msg);
         }
         cli::Format::Json => {
@@ -216,16 +238,20 @@ fn scan_parsed(
         }
     }
 
+    if args.webhook.is_some() {
+        crate::webhook::deliver_opt(args.webhook.as_deref(), &report::json::render(&report)?)?;
+    }
+
     let gate_tripped = report.findings.iter().any(|f| f.severity >= args.severity);
     Ok(gate_tripped)
 }
 
 /// gochi's closing verdict for a static scan: a mood + a severity breakdown, or
 /// an all-clear. Bad on any critical/high, alert on softer findings.
-fn scan_verdict(findings: &[model::Finding]) -> (gochi::Mood, String) {
+fn scan_verdict(report: &model::Report, skipped: bool, known: usize) -> (gochi::Mood, String) {
     use model::Severity::*;
     let (mut crit, mut high, mut med, mut low) = (0, 0, 0, 0);
-    for f in findings {
+    for f in &report.findings {
         match f.severity {
             Critical => crit += 1,
             High => high += 1,
@@ -236,6 +262,25 @@ fn scan_verdict(findings: &[model::Finding]) -> (gochi::Mood, String) {
     }
     let total = crit + high + med + low;
     if total == 0 {
+        if skipped {
+            return (
+                gochi::Mood::Alert,
+                "inventory only — no code was scanned (--skip-analyze)".into(),
+            );
+        }
+        let unread = |d: &model::Diagnostic| d.kind == model::DIAG_CODE_NOT_SCANNED;
+        if report.diagnostics.iter().any(unread) {
+            return (
+                gochi::Mood::Alert,
+                "no malicious patterns found, but some dependency code was not scanned".into(),
+            );
+        }
+        if known > 0 {
+            return (
+                gochi::Mood::Happy,
+                format!("nothing new — {known} finding(s) already in the baseline"),
+            );
+        }
         return (
             gochi::Mood::Happy,
             "clean — no malicious patterns found".into(),

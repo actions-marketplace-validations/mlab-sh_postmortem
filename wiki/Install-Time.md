@@ -93,15 +93,21 @@ the project's other suppressions, because they suppress the same way.
 ### Other ecosystems have no gate at all
 
 Python's `setup.py` runs arbitrary code with nothing to withhold it; the same
-goes for gem extensions and composer scripts. Those are reported as `runs`
-rather than `pending` — saying "pending" would imply an approval step that does
-not exist.
+goes for a crate's `build.rs` and proc-macros, a gem's `extconf.rb` and a
+Composer plugin. Those are reported as `runs` rather than `pending` — saying
+"pending" would imply an approval step that does not exist.
+
+Because nearly every native crate has a build script, these are listed only
+when the code looks hostile: a network client or a credential path (High), or
+two weaker signals together such as a shell plus base64 (Medium). An ordinary
+`cc` / `pkg-config` probe stays quiet.
 
 ### Exit codes
 
 | Exit | When |
 | --- | --- |
 | `1` | A script looks hostile, or `--fail-on-pending` and something awaits approval. |
+| `2` | No supported ecosystem found, or any other error. |
 | `0` | Otherwise. Merely-pending does not fail by default: a fresh project has everything pending, and that is not a finding. |
 
 ## `postmortem hook`

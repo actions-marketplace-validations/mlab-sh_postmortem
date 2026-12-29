@@ -36,7 +36,10 @@ pub struct Vuln {
     /// GHSA / CVE / OSV id.
     pub id: String,
     pub severity: Severity,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    /// `default` as well: an empty summary is written without the key, and
+    /// without it here that record failed to read back — the whole cached
+    /// scan was dropped as corrupt and the lockfile re-sent on every run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     /// The earliest version that fixes this advisory *for the installed
     /// version*, when the database publishes one.
@@ -58,6 +61,171 @@ pub struct VulnPackage {
     pub vulns: Vec<Vuln>,
 }
 
+/// `format`s that mlab cannot parse itself: the file is parsed here and its
+/// coordinates are sent through [`scan_coordinates`] under this OSV ecosystem.
+pub const COORDS_GO: &str = "coords:Go";
+pub const COORDS_NUGET: &str = "coords:NuGet";
+pub const COORDS_SWIFT: &str = "coords:SwiftURL";
+pub const COORDS_CONAN: &str = "coords:ConanCenter";
+pub const COORDS_MAVEN: &str = "coords:Maven";
+pub const COORDS_HACKAGE: &str = "coords:Hackage";
+pub const COORDS_CRAN: &str = "coords:CRAN";
+pub const COORDS_JULIA: &str = "coords:Julia";
+/// vcpkg ports: no OSV ecosystem, so only their NVD CPE (see [`crate::cpe`]).
+pub const COORDS_VCPKG: &str = "coords:vcpkg";
+/// Files mixing registries (deno.lock, bun.lock, conda): each package goes
+/// under its own OSV ecosystem, and one without is left out.
+pub const COORDS_MIXED: &str = "coords:*";
+
+/// vcpkg ports by their CPE. A build's status file has the installed versions;
+/// without one, the manifest's registry baseline gives them — the one network
+/// read here, of an immutable file, cached by commit.
+fn vcpkg_coordinates(
+    agent: &crate::settings::Agents,
+    cache: &Cache,
+    manifest: &Path,
+) -> Result<Vec<(String, String, String)>> {
+    use crate::parsers::cpp;
+    let status = manifest.with_file_name("vcpkg_installed/vcpkg/status");
+    let status = status.is_file().then_some(status);
+    let mut deps = cpp::parse_vcpkg(manifest, status.as_deref())?;
+    if status.is_none()
+        && let Some(sha) = cpp::vcpkg_baseline(manifest)
+    {
+        cpp::vcpkg_apply_baseline(manifest, &mut deps, &vcpkg_baseline_versions(agent, cache, &sha)?);
+    }
+    Ok(deps
+        .into_iter()
+        .flat_map(|d| {
+            crate::cpe::coordinates(&d.name, &d.version)
+                .into_iter()
+                .map(move |eco| (eco, d.name.clone(), d.version.clone()))
+        })
+        .collect())
+}
+
+/// `port -> version` at a microsoft/vcpkg commit, from its
+/// `versions/baseline.json` (~200 KB, never changes for a commit).
+fn vcpkg_baseline_versions(
+    agent: &crate::settings::Agents,
+    cache: &Cache,
+    sha: &str,
+) -> Result<std::collections::HashMap<String, String>> {
+    if let Some(hit) = cache.get("vcpkg-baseline", sha) {
+        return Ok(hit);
+    }
+    let raw = crate::settings::Settings::load_or_warn().network.endpoints.github_raw();
+    let url = format!("{raw}/microsoft/vcpkg/{sha}/versions/baseline.json");
+    let body = agent
+        .for_url(&url)
+        .get(&url)
+        .call()
+        .with_context(|| format!("fetching the vcpkg baseline {sha}"))?
+        .into_string()?;
+    let doc: serde_json::Value = serde_json::from_str(&body).context("parsing the vcpkg baseline")?;
+    let versions: std::collections::HashMap<String, String> = doc["default"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(port, v)| Some((port.clone(), v["baseline"].as_str()?.to_string())))
+        .collect();
+    cache.put("vcpkg-baseline", sha, &versions);
+    Ok(versions)
+}
+
+/// The `(OSV ecosystem, name, version)` coordinates of a file mlab cannot read.
+fn coordinates_of(path: &Path, osv_eco: &str) -> Result<Vec<(String, String, String)>> {
+    let deps = match osv_eco {
+        "Go" => crate::parsers::go::parse(path, None)?,
+        "NuGet" => crate::parsers::dotnet::parse(Some(path), None)?,
+        "SwiftURL" => crate::parsers::swift::parse_package_resolved(path, None)?,
+        // sbt and Leiningen: the build file names which.
+        "Maven" if path.file_name().is_some_and(|n| n == "project.clj") => {
+            crate::parsers::lein::parse(path)?
+        }
+        "Maven" => crate::parsers::sbt::parse(path)?,
+        "Hackage" => {
+            let lock = path
+                .file_name()
+                .is_some_and(|n| n == "cabal.project.freeze" || n == "stack.yaml.lock");
+            crate::parsers::haskell::parse((!lock).then_some(path), lock.then_some(path))?
+        }
+        "CRAN" => crate::parsers::r::parse(path, None)?,
+        "Julia" => crate::parsers::julia::parse(path, None)?,
+        "*" => {
+            let deps = match path.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+                "deno.lock" => crate::parsers::deno::parse(path)?,
+                "bun.lock" => crate::parsers::bun::parse(path)?,
+                "conda-lock.yml" => crate::parsers::conda::parse(None, Some(path))?,
+                _ => crate::parsers::conda::parse(Some(path), None)?,
+            };
+            // A conda package that depends on `python` is a Python distribution
+            // (noarch or a compiled extension, e.g. numpy): PyPI's advisories
+            // are its advisories. The native libraries go by their CPE.
+            let on_python: std::collections::HashSet<String> = deps
+                .iter()
+                .filter(|d| d.ecosystem == crate::model::Ecosystem::Conda && d.name == "python")
+                .flat_map(|d| d.parents.iter().map(|(n, _)| n.clone()))
+                .collect();
+            return Ok(deps
+                .into_iter()
+                .filter(|d| !d.version.is_empty() && d.version != "managed")
+                .flat_map(|d| {
+                    let eco = match d.ecosystem {
+                        crate::model::Ecosystem::Node => "npm",
+                        crate::model::Ecosystem::Python => "PyPI",
+                        // A native conda package (openssl, libsqlite) by its CPE.
+                        crate::model::Ecosystem::Conda if on_python.contains(&d.name) => {
+                            return crate::parsers::conda::pypi_name(&d.name)
+                                .map(|n| ("PyPI".to_string(), n.to_string(), d.version.clone()))
+                                .into_iter()
+                                .collect();
+                        }
+                        crate::model::Ecosystem::Conda => {
+                            return crate::cpe::coordinates(&d.name, &d.version)
+                                .into_iter()
+                                .map(|eco| (eco, d.name.clone(), d.version.clone()))
+                                .collect();
+                        }
+                        _ => return Vec::new(),
+                    };
+                    vec![(eco.to_string(), d.name, d.version)]
+                })
+                .collect());
+        }
+        "ConanCenter" => {
+            let lock = path.file_name().is_some_and(|n| n == "conan.lock");
+            crate::parsers::cpp::parse_conan(lock.then_some(path), (!lock).then_some(path))?
+        }
+        other => anyhow::bail!("no coordinate parser for {other}"),
+    };
+    Ok(deps
+        .into_iter()
+        // `managed` (no version anywhere), a branch pin, a Conan range or
+        // system wrapper match no advisory range.
+        .filter(|d| {
+            !d.version.is_empty()
+                && !matches!(d.version.as_str(), "managed" | "system")
+                && !d.version.starts_with('[')
+        })
+        .flat_map(|d| {
+            // renv.lock mixes CRAN and Bioconductor; OSV keeps them apart.
+            let bioc = d.resolved_url.as_deref().is_some_and(|u| u.contains("bioconductor.org"));
+            let eco = if osv_eco == "CRAN" && bioc { "Bioconductor" } else { osv_eco };
+            // OSV's ConanCenter is close to empty: the library's NVD CPE too.
+            let cpe: Vec<_> = if osv_eco == "ConanCenter" {
+                crate::cpe::coordinates(&d.name, &d.version)
+                    .into_iter()
+                    .map(|c| (c, d.name.clone(), d.version.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            std::iter::once((eco.to_string(), d.name, d.version)).chain(cpe)
+        })
+        .collect())
+}
+
 /// Scan one lockfile through mlab. `format` is a mlab format hint
 /// (`npm`/`cargo`/`pip`/`composer`/`gem`/`go`) or empty for auto-detect.
 /// Returns only the packages that carry vulnerabilities.
@@ -69,6 +237,14 @@ pub fn scan(
     format: &str,
     scan_url: &str,
 ) -> Result<Vec<VulnPackage>> {
+    if format == COORDS_VCPKG {
+        let coords = vcpkg_coordinates(agent, cache, lockfile)?;
+        return scan_coordinates(agent, cache, token, &coords, scan_url);
+    }
+    if let Some(osv_eco) = format.strip_prefix("coords:") {
+        let coords = coordinates_of(lockfile, osv_eco)?;
+        return scan_coordinates(agent, cache, token, &coords, scan_url);
+    }
     let bytes =
         std::fs::read(lockfile).with_context(|| format!("reading {}", lockfile.display()))?;
 
@@ -91,17 +267,7 @@ pub fn scan(
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
 
-    let body = match req.send_bytes(&bytes) {
-        Ok(resp) => resp.into_string()?,
-        Err(ureq::Error::Status(429, _)) => anyhow::bail!("mlab rate limit reached (try a token)"),
-        Err(ureq::Error::Status(code, resp)) => {
-            anyhow::bail!(
-                "mlab scan failed ({code}): {}",
-                resp.into_string().unwrap_or_default()
-            )
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let body = send(req, &bytes)?;
 
     let doc: serde_json::Value = serde_json::from_str(&body).context("parsing mlab response")?;
     let out = parse_response(&doc);
@@ -114,6 +280,51 @@ pub fn scan(
     Ok(out)
 }
 
+/// [`scan`] over several lockfiles at once, results in input order. Each scan
+/// is one upload and a server-side resolve, so a monorepo's lockfiles no longer
+/// queue behind each other; four at a time keeps a large one polite to the
+/// service. The request count, and so the quota spent, is unchanged.
+pub fn scan_many(
+    agent: &crate::settings::Agents,
+    cache: &Cache,
+    token: Option<&str>,
+    targets: &[(&Path, &str)],
+    scan_url: &str,
+) -> Vec<Result<Vec<VulnPackage>>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<Option<Result<Vec<VulnPackage>>>>> =
+        targets.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|s| {
+        // Anonymous callers get one scan per ~10 s: parallel uploads would
+        // only queue on 429s, so they go one at a time.
+        let workers = if token.is_some() { 4 } else { 1 };
+        for _ in 0..targets.len().min(workers) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((lock, fmt)) = targets.get(i) else {
+                        break;
+                    };
+                    *out[i].lock().unwrap() = Some(scan(agent, cache, token, lock, fmt, scan_url));
+                }
+            });
+        }
+    });
+    out.into_iter()
+        .map(|slot| slot.into_inner().unwrap().expect("every target scanned"))
+        .collect()
+}
+
+/// How long a coordinate's advisory lookup is reused. Unlike a lockfile scan,
+/// a clean answer is cached too — most of an OS inventory is clean, and
+/// re-asking for all of it made every run one large request — so it has to
+/// expire: an advisory published tomorrow must reach tomorrow's run.
+const COORDINATE_TTL: Duration = Duration::from_secs(12 * 3600);
+
+/// Coordinates per pre-parsed request: mlab's anonymous `max_packages`, the
+/// lowest tier, so the same chunking holds with or without a token.
+const COORDINATE_CHUNK: usize = 512;
+
 /// Scan a pre-resolved coordinate set — `(ecosystem, name, version)` — through
 /// mlab's `/api/v2/scan` in its **pre-parsed** mode (`{"packages":[…]}`). Used by
 /// the [`crate::osv`] system path, whose packages come from the OS package
@@ -122,7 +333,9 @@ pub fn scan(
 ///
 /// Unlike [`scan`], the pre-parsed response echoes no `packages` array — only
 /// `results`, aligned to input order — so we zip against the coordinates we
-/// sent. Cached by the coordinate-set content hash.
+/// sent. Each coordinate's answer, clean or not, is cached for
+/// [`COORDINATE_TTL`], and only the coordinates without one are sent: an
+/// upgrade of three packages is a three-package request, not the inventory.
 pub(crate) fn scan_coordinates(
     agent: &crate::settings::Agents,
     cache: &Cache,
@@ -130,22 +343,87 @@ pub(crate) fn scan_coordinates(
     coords: &[(String, String, String)],
     scan_url: &str,
 ) -> Result<Vec<VulnPackage>> {
-    if coords.is_empty() {
-        return Ok(Vec::new());
+    let key = |(eco, name, version): &(String, String, String)| format!("{eco}|{name}@{version}");
+    let mut known: Vec<Option<Vec<Vuln>>> = coords
+        .iter()
+        .map(|c| cache.get_fresh::<Vec<Vuln>>("vuln-coord", &key(c), COORDINATE_TTL))
+        .collect();
+    let unknown: Vec<usize> = (0..coords.len()).filter(|&i| known[i].is_none()).collect();
+    if !unknown.is_empty() {
+        let sent: Vec<(String, String, String)> =
+            unknown.iter().map(|&i| coords[i].clone()).collect();
+        // The service answers at most `max_packages` coordinates per request
+        // (512 anonymous) and silently drops the rest, so ask in chunks.
+        let mut answers = Vec::with_capacity(sent.len());
+        for chunk in sent.chunks(COORDINATE_CHUNK) {
+            answers.extend(query_coordinates(agent, token, chunk, scan_url)?);
+        }
+        for (i, answer) in unknown.iter().zip(answers) {
+            if let Some(vulns) = &answer {
+                cache.put("vuln-coord", &key(&coords[*i]), vulns);
+                if !vulns.is_empty() {
+                    let (_, name, version) = &coords[*i];
+                    cache.put("vuln", &format!("{name}@{version}"), vulns);
+                }
+            }
+            known[*i] = answer;
+        }
     }
+
+    let mut out: Vec<VulnPackage> = Vec::new();
+    for ((eco, name, version), vulns) in coords.iter().zip(known) {
+        let Some(vulns) = vulns.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        merge(
+            &mut out,
+            vec![VulnPackage {
+                name: name.clone(),
+                version: version.clone(),
+                ecosystem: crate::cpe::display_ecosystem(eco).to_string(),
+                vulns,
+            }],
+        );
+    }
+    Ok(out)
+}
+
+/// Append `more` to `into`, a package already there (asked by its OSV
+/// coordinate and its CPE, or declared by two lockfiles of one project) staying
+/// one entry with each advisory once.
+pub fn merge(into: &mut Vec<VulnPackage>, more: Vec<VulnPackage>) {
+    for pkg in more {
+        match into.iter_mut().find(|p| p.name == pkg.name && p.version == pkg.version) {
+            Some(p) => {
+                for v in pkg.vulns {
+                    if !p.vulns.iter().any(|x| x.id == v.id) {
+                        p.vulns.push(v);
+                    }
+                }
+            }
+            None => into.push(pkg),
+        }
+    }
+}
+
+/// One pre-parsed `/api/v2/scan` request: per coordinate, in input order, its
+/// advisories — or `None` where the service had no answer (see
+/// [`parse_coordinate_results`]).
+fn query_coordinates(
+    agent: &crate::settings::Agents,
+    token: Option<&str>,
+    coords: &[(String, String, String)],
+    scan_url: &str,
+) -> Result<Vec<Option<Vec<Vuln>>>> {
     let packages: Vec<_> = coords
         .iter()
-        .map(|(eco, name, version)| {
-            serde_json::json!({ "ecosystem": eco, "name": name, "version": version })
+        .map(|(eco, name, version)| match crate::cpe::uri(eco, version) {
+            Some(cpe) => serde_json::json!({ "cpe": cpe }),
+            None => serde_json::json!({ "ecosystem": eco, "name": name, "version": version }),
         })
         .collect();
     let payload = serde_json::to_vec(&serde_json::json!({ "packages": packages }))
         .context("serializing scan coordinates")?;
-
-    let key = format!("sys-{}", content_key(&payload));
-    if let Some(hit) = cache.get::<Vec<VulnPackage>>("vuln-scan", &key) {
-        return Ok(hit);
-    }
 
     let mut req = agent
         .for_url(scan_url)
@@ -155,8 +433,27 @@ pub(crate) fn scan_coordinates(
     if let Some(t) = token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
-    let body = match req.send_bytes(&payload) {
-        Ok(resp) => resp.into_string()?,
+    let body = send(req, &payload)?;
+
+    let doc: serde_json::Value = serde_json::from_str(&body).context("parsing mlab response")?;
+    Ok(parse_coordinate_results(coords, &doc))
+}
+
+/// POST one scan. A 429 that says when the window reopens (anonymous callers
+/// get one scan per ~10 s) is waited out once rather than failing the scan.
+fn send(req: ureq::Request, body: &[u8]) -> Result<String> {
+    let sent = match req.clone().send_bytes(body) {
+        Err(ureq::Error::Status(429, resp)) => match crate::resolve::rate_limit_wait(&resp) {
+            Some(wait) => {
+                std::thread::sleep(wait);
+                req.send_bytes(body)
+            }
+            None => Err(ureq::Error::Status(429, resp)),
+        },
+        sent => sent,
+    };
+    match sent {
+        Ok(resp) => Ok(resp.into_string()?),
         Err(ureq::Error::Status(429, _)) => anyhow::bail!("mlab rate limit reached (try a token)"),
         Err(ureq::Error::Status(code, resp)) => {
             anyhow::bail!(
@@ -164,52 +461,40 @@ pub(crate) fn scan_coordinates(
                 resp.into_string().unwrap_or_default()
             )
         }
-        Err(e) => return Err(e.into()),
-    };
-
-    let doc: serde_json::Value = serde_json::from_str(&body).context("parsing mlab response")?;
-    let out = parse_coordinate_results(coords, &doc);
-
-    for vp in &out {
-        cache.put("vuln", &format!("{}@{}", vp.name, vp.version), &vp.vulns);
+        Err(e) => Err(e.into()),
     }
-    cache.put("vuln-scan", &key, &out);
-    Ok(out)
 }
 
 /// Zip the coordinates we sent against the pre-parsed scan's `results` (aligned
-/// to input order), keeping only coordinates that carry advisories. A result
-/// with `ok:false` is an outage/unqueryable marker, not "no vulns" — skip it
-/// (its `vulns` is absent, so it naturally drops out).
+/// to input order): each coordinate's advisories, empty when clean. A result
+/// with `ok:false` — or none at all — is an outage/unqueryable marker, not "no
+/// vulns": it comes back `None`, reported as clean for this run but never
+/// cached as clean.
 fn parse_coordinate_results(
     coords: &[(String, String, String)],
     doc: &serde_json::Value,
-) -> Vec<VulnPackage> {
-    let Some(results) = doc.get("results").and_then(|r| r.as_array()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for ((eco, name, version), res) in coords.iter().zip(results) {
-        let vulns: Vec<Vuln> = res
-            .get("vulns")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
+) -> Vec<Option<Vec<Vuln>>> {
+    let results = doc
+        .get("results")
+        .and_then(|r| r.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    coords
+        .iter()
+        .enumerate()
+        .map(|(i, (_, name, version))| {
+            let res = results.get(i)?;
+            if res.get("ok").and_then(|o| o.as_bool()) == Some(false) {
+                return None;
+            }
+            let arr = res.get("vulns")?.as_array()?;
+            Some(
                 arr.iter()
                     .map(|v| parse_vuln_for(v, name, version))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if vulns.is_empty() {
-            continue;
-        }
-        out.push(VulnPackage {
-            name: name.clone(),
-            version: version.clone(),
-            ecosystem: eco.clone(),
-            vulns,
-        });
-    }
-    out
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// Zip mlab's parallel `packages` / `results` arrays into per-package vulns,
@@ -481,11 +766,29 @@ fn cvss_roundup(x: f64) -> f64 {
     }
 }
 
+/// The cache key for a lockfile's content: SipHash-2-4 under two fixed keys,
+/// 128 bits.
+///
+/// Not `DefaultHasher`, whose algorithm the standard library is free to change
+/// between releases: a toolchain upgrade re-keyed every scan and re-sent every
+/// lockfile against the anonymous 8/h. `SipHasher` is deprecated only in
+/// favour of that one, and is pinned to SipHash-2-4. (Moving to it re-keys the
+/// cache once.)
+///
+/// Not FNV either, though it would be as stable: the key decides whose scan a
+/// lockfile gets, and a lockfile is attacker-supplied — a PR can carry one
+/// crafted to collide with the base branch's, and inherit its clean result.
+/// FNV collisions are constructible; 128 bits of SipHash put even a birthday
+/// pair at 2^64.
+#[allow(deprecated)]
 fn content_key(bytes: &[u8]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    format!("{:016x}", h.finish())
+    use std::hash::{Hasher, SipHasher};
+    let half = |k: u64| {
+        let mut h = SipHasher::new_with_keys(k, !k);
+        h.write(bytes);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 #[cfg(test)]
@@ -538,10 +841,136 @@ mod tests {
             ]
         });
         let out = parse_coordinate_results(&coords, &doc);
-        assert_eq!(out.len(), 1, "only the vulnerable coordinate is kept");
-        assert_eq!(out[0].name, "curl");
-        assert_eq!(out[0].ecosystem, "Debian:12");
-        assert_eq!(out[0].vulns[0].severity, Severity::Critical);
+        assert_eq!(out.len(), 3, "one answer per coordinate sent");
+        assert_eq!(out[0], Some(vec![]), "clean, and said so");
+        assert_eq!(out[1].as_ref().unwrap()[0].severity, Severity::Critical);
+        assert_eq!(out[2], None, "an outage is not clean");
+    }
+
+    #[test]
+    fn coordinates_answered_by_the_cache_send_nothing() {
+        let dir = std::env::temp_dir().join(format!("pm-vuln-coord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::at(dir.clone());
+        let coords: Vec<(String, String, String)> = vec![
+            ("Debian:12".into(), "clean-pkg".into(), "1.0".into()),
+            ("Debian:12".into(), "curl".into(), "7.74.0".into()),
+        ];
+        cache.put("vuln-coord", "Debian:12|clean-pkg@1.0", &Vec::<Vuln>::new());
+        let hit = Vuln {
+            id: "DEBIAN-CVE-2022-32207".into(),
+            severity: Severity::Critical,
+            summary: String::new(),
+            fixed: None,
+        };
+        cache.put("vuln-coord", "Debian:12|curl@7.74.0", &vec![hit.clone()]);
+        // Nothing listens here: any request would fail the call.
+        let agents = crate::settings::NetworkSettings::default().agents(Duration::from_secs(1));
+        let out = scan_coordinates(&agents, &cache, None, &coords, "http://127.0.0.1:9/scan")
+            .expect("answered from the cache alone");
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].name.as_str(), &out[0].vulns), ("curl", &vec![hit]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_conan_library_is_also_asked_by_its_cpe() {
+        let dir = std::env::temp_dir().join(format!("pm-vuln-conan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("conan.lock");
+        std::fs::write(
+            &lock,
+            r#"{"version":"0.5","requires":["openssl/3.6.3#ab%1","benchmark/1.9.5#cd%2"]}"#,
+        )
+        .unwrap();
+        let mut coords = coordinates_of(&lock, "ConanCenter").unwrap();
+        coords.sort();
+        let t = |e: &str, n: &str, v: &str| (e.to_string(), n.to_string(), v.to_string());
+        assert_eq!(
+            coords,
+            [
+                // Uncurated: OSV only, never a guessed CPE.
+                t("CPE:openssl:openssl", "openssl", "3.6.3"),
+                t("ConanCenter", "benchmark", "1.9.5"),
+                t("ConanCenter", "openssl", "3.6.3"),
+            ]
+        );
+        assert_eq!(
+            crate::cpe::uri(&coords[0].0, &coords[0].2).as_deref(),
+            Some("cpe:2.3:a:openssl:openssl:3.6.3:*:*:*:*:*:*:*")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn conda_python_packages_go_to_pypi_and_native_ones_by_cpe() {
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lock-conda/conda-lock.yml");
+        let coords = coordinates_of(&lock, "*").unwrap();
+        let has = |e: &str, n: &str| coords.iter().any(|(ce, cn, _)| ce == e && cn == n);
+        assert!(has("PyPI", "requests") && has("PyPI", "numpy"));
+        assert!(has("PyPI", "brotli"), "brotli-python under its PyPI name");
+        assert!(has("CPE:openssl:openssl", "openssl"));
+        assert!(has("CPE:python:python", "python"));
+        // A metapackage is neither.
+        assert!(!coords.iter().any(|(_, n, _)| n == "cpython"));
+        // A native library outside the CPE table is not sent at all.
+        assert!(!coords.iter().any(|(_, n, _)| n == "libffi"));
+    }
+
+    #[test]
+    fn unbuilt_vcpkg_ports_are_versioned_by_their_baseline() {
+        let dir = std::env::temp_dir().join(format!("pm-vuln-vcpkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("vcpkg.json");
+        std::fs::write(&manifest, r#"{"dependencies": ["zlib", "breakpad"], "builtin-baseline": "f00d"}"#).unwrap();
+        let cache = Cache::at(dir.join("cache"));
+        let baseline: std::collections::HashMap<String, String> =
+            [("zlib".to_string(), "1.3.1".to_string()), ("breakpad".to_string(), "2024-02-16".to_string())].into();
+        // Cached: nothing listens at the endpoint, a fetch would fail the call.
+        cache.put("vcpkg-baseline", "f00d", &baseline);
+        let agents = crate::settings::NetworkSettings::default().agents(Duration::from_secs(1));
+        let coords = vcpkg_coordinates(&agents, &cache, &manifest).unwrap();
+        // zlib by its CPE at the baseline's version; breakpad has no CPE.
+        assert_eq!(coords, [("CPE:zlib:zlib".to_string(), "zlib".to_string(), "1.3.1".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn osv_and_cpe_answers_for_one_package_merge() {
+        let dir = std::env::temp_dir().join(format!("pm-vuln-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::at(dir.clone());
+        let v = |id: &str| Vuln { id: id.into(), severity: Severity::High, summary: String::new(), fixed: None };
+        let coords: Vec<(String, String, String)> = vec![
+            ("ConanCenter".into(), "openssl".into(), "3.6.3".into()),
+            ("CPE:openssl:openssl".into(), "openssl".into(), "3.6.3".into()),
+        ];
+        cache.put("vuln-coord", "ConanCenter|openssl@3.6.3", &vec![v("CVE-1")]);
+        cache.put("vuln-coord", "CPE:openssl:openssl|openssl@3.6.3", &vec![v("CVE-1"), v("CVE-2")]);
+        let agents = crate::settings::NetworkSettings::default().agents(Duration::from_secs(1));
+        let out = scan_coordinates(&agents, &cache, None, &coords, "http://127.0.0.1:9/scan").unwrap();
+        assert_eq!(out.len(), 1, "one package, one entry");
+        let ids: Vec<&str> = out[0].vulns.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["CVE-1", "CVE-2"], "each advisory once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn content_key_is_stable_siphash() {
+        // The SipHash-2-4 reference vector (key 00..0f, empty message): pins
+        // the algorithm, which is the whole point of not using DefaultHasher.
+        #[allow(deprecated)]
+        let reference = {
+            use std::hash::{Hasher, SipHasher};
+            SipHasher::new_with_keys(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908).finish()
+        };
+        assert_eq!(reference, 0x726f_db47_dd0e_0e31);
+        // And the key itself, so a change to how it is derived is a decision.
+        assert_eq!(content_key(b"{}").len(), 32);
+        assert_eq!(content_key(b"{}"), content_key(b"{}"));
+        assert_ne!(content_key(b"{}"), content_key(b"{ }"));
+        assert_eq!(content_key(b""), "4d0617e48cf8737b15f9c9e4409f3326");
     }
 
     #[test]

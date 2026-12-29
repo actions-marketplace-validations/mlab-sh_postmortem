@@ -9,8 +9,10 @@ or freshly-transferred source repos, and known vulnerabilities.
 
 postmortem sends **no telemetry**. `scan` and the default `tree` / `system` views
 run entirely on your machine; the network is touched only on the paths that need
-it (`--online` reputation, `--vulns` advisories), and every response is cached
-locally.
+it: `--online`, `ghost` and `timeline` (registries and source hosts), `--vulns`
+and `fix` (advisories, which [upload most lockfiles whole](Tree#--vulns---known-vulnerabilities)),
+`diff <PR URL>`, `system inspect --deep`, `--image` when the image is not local,
+and `--webhook`.
 
 ---
 
@@ -27,17 +29,20 @@ locally.
 | [`diff`](Diff) | Compare two project states — or a GitHub PR by URL — and assess what the change introduces. |
 | [`sbom`](Sbom) | Export the resolved dependency graph as a CycloneDX 1.5 SBOM. |
 | [`system`](System) | Audit the machine's OS package managers (Homebrew, pacman/AUR, apt/dpkg, dnf/rpm, Nix, apk, and on [Windows](Windows) WinGet, MSIX, Chocolatey, Scoop and the registry) with the same risk scoring. |
+| [`harden`](Harden) | Evaluate how the project consumes dependencies against the CIRSEC baseline (CB-DEP): release-age gates, frozen installs, install scripts, registries, CI. `harden info` lists what is checked. |
 | [`scripts`](Install-Time) | Which dependencies execute code at install time, whether each is approved, and what its script does. |
 | [`hook`](Install-Time) | The git pre-commit hook that scans staged dependency changes. |
 | [`watch`](Install-Time) | Re-scan whenever a lockfile changes. |
 | [`timeline`](Timeline) | Lay a package's release history out in order: handovers, install scripts, repository moves. |
+| [`hunt`](Hunt) | Incident response: every project under a directory that pins a compromised package now or did in its git history, with the exposure window and the commit that brought it in. |
+| [`ghost`](Ghost) | Diff each npm dependency's published tarball against the commit it was published from, and flag code or install hooks the source never had. |
 | [`ci`](CI-Templates) | Print a ready-to-commit pipeline for GitLab CI, Azure DevOps, Jenkins or GitHub Actions. |
 | [`allowlist`](Allowlist) | Every suppression the project declares, with how long each has left to run. |
 | [`cache`](Cache) | Inspect (`info`, `path`) and clear (`prune`) the on-disk cache used by the online paths. |
 
 ## Key concepts
 
-- **[Ecosystems & Hosts](Ecosystems-and-Hosts)** - the 7 language ecosystems and
+- **[Ecosystems & Hosts](Ecosystems-and-Hosts)** - the 20 language ecosystems and
   3 code hosts postmortem understands.
 - **[Online resolution](Online-Resolution)** - how `--online` turns a package
   into a `risk:dep` score, plus `--languages`.
@@ -107,6 +112,17 @@ sudo apt update && sudo apt install postmortem
 The signing key fingerprint is `717894BC C0E057E4 F9BBF3CA C0E287DD 9609A065` — check it
 with `gpg --show-keys --with-fingerprint /etc/apt/keyrings/postmortem.asc` before trusting
 the repository.
+
+**dnf / zypper** (Fedora, RHEL, Rocky, Alma, openSUSE)
+
+```bash
+sudo curl -fsSL https://pkg.mlab.sh/rpm/mlab.repo -o /etc/yum.repos.d/mlab.repo
+sudo dnf install postmortem
+```
+
+Same signing key as apt: dnf asks you to confirm fingerprint
+`717894BC C0E057E4 F9BBF3CA C0E287DD 9609A065` on first install. On openSUSE, use
+`sudo zypper addrepo https://pkg.mlab.sh/rpm/mlab.repo && sudo zypper install postmortem`.
 
 **Prebuilt binary**: a tarball per target — a zip on Windows — on the
 [releases page](https://github.com/mlab-sh/postmortem/releases), for macOS,

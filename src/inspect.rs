@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, bail};
-use owo_colors::OwoColorize;
+use crate::color::Paint;
 
 use crate::model::{DepRef, Dependency, Severity};
 use crate::resolve::{RepoRef, Resolution};
@@ -34,7 +34,14 @@ pub fn run(args: &crate::cli::InspectArgs) -> Result<()> {
         bail!("no supported system package manager found");
     };
     let loader = gochi::Loader::spinner("gochi reading installed packages", ui.animating());
-    let inv = match system::inventory(backend, system::Opts::default()) {
+    // The whole-machine integrity sweeps only feed `inv.notes`, which neither
+    // the focused tree nor `--deep` renders — and `rpm -Va` / `dpkg --verify`
+    // hash every installed file to produce them.
+    let opts = system::Opts {
+        skip_integrity: true,
+        ..system::Opts::default()
+    };
+    let inv = match system::inventory(backend, opts) {
         Ok(inv) => {
             loader.finish(gochi::Mood::Happy, format!("read {}", inv.summary));
             inv
@@ -55,13 +62,18 @@ pub fn run(args: &crate::cli::InspectArgs) -> Result<()> {
     }
 
     if !args.deep {
-        return render_focused(&args.package, &sub, &inv);
+        return render_focused(args, &sub, &inv);
     }
     deep(args, &sub, &ui)
 }
 
 /// Basic mode: the offline subtree with the same signals/scoring as `system`.
-fn render_focused(pkg: &str, sub: &[Dependency], inv: &system::Inventory) -> Result<()> {
+fn render_focused(
+    args: &crate::cli::InspectArgs,
+    sub: &[Dependency],
+    inv: &system::Inventory,
+) -> Result<()> {
+    let pkg = args.package.as_str();
     let eco = sub
         .first()
         .map(|d| d.ecosystem.as_str())
@@ -70,6 +82,15 @@ fn render_focused(pkg: &str, sub: &[Dependency], inv: &system::Inventory) -> Res
     let mut forest = tree::build_focused(pkg, &[eco], sub, None, pkg);
     system::annotate(&mut forest, &inv.signals);
     tree::score(&mut forest);
+    if args.json {
+        // Same shape as `system --json`, scoped to one package's subtree.
+        let out = serde_json::to_string_pretty(&forest)?;
+        let path = args.output.as_deref().unwrap_or(Path::new("-"));
+        return crate::cli::OutputTarget::resolve_named(Some(path), "inspect", "json").write(&out);
+    }
+    if args.output.is_some() {
+        bail!("--output needs --json (or --deep) outside of --deep");
+    }
     tree::render(&forest);
     Ok(())
 }
@@ -121,29 +142,33 @@ fn deep(args: &crate::cli::InspectArgs, sub: &[Dependency], ui: &ui::Ui) -> Resu
 
     let bar = gochi::Loader::start(targets.len() as u64, ui.animating());
     bar.step("cloning + analyzing sources");
-    let mut analyzed: Vec<RepoAudit> = Vec::new();
     let vuln_ctx = (
         crate::vuln::agent(&settings.network),
         crate::cache::Cache::open(),
         settings.vuln_token(),
         crate::vuln::scan_url(&settings.network),
     );
-    for (name, repo) in &targets {
+    // Each repo is a network-bound clone then a scan, and one at a time they
+    // added up to minutes on a large tree. A small pool overlaps the clones
+    // with each other's scans; results come back in `targets` order, so the
+    // report reads exactly as the serial run's did. Each clone is deleted as
+    // soon as it has been audited, which also bounds the disk in use to the
+    // pool's width rather than the whole tree.
+    let indexed: Vec<(usize, &(String, RepoRef))> = targets.iter().enumerate().collect();
+    let analyzed: Vec<RepoAudit> = system::par_map(&indexed, 4, |(i, (name, repo))| {
         bar.step(format!("git clone {}", repo.slug()));
-        let dest = work.join(sanitize(&repo.slug()));
-        if git_clone(&clone_url(repo), &dest) {
-            analyzed.push(audit_clone(
-                name,
-                repo,
-                &dest,
-                &vuln_ctx,
-                args.allow_test_files,
-            ));
+        // Indexed so two slugs that sanitize alike can't share a directory
+        // while both are in flight.
+        let dest = work.join(format!("{i}-{}", sanitize(&repo.slug())));
+        let audit = if git_clone(&clone_url(repo), &dest) {
+            audit_clone(name, repo, &dest, &vuln_ctx, args.allow_test_files)
         } else {
-            analyzed.push(RepoAudit::clone_failed(name, repo));
-        }
+            RepoAudit::clone_failed(name, repo)
+        };
+        let _ = std::fs::remove_dir_all(&dest);
         bar.inc();
-    }
+        audit
+    });
     let findings_total: usize = analyzed.iter().map(|a| a.findings.len()).sum();
     bar.finish(
         if findings_total > 0 {
@@ -157,13 +182,29 @@ fn deep(args: &crate::cli::InspectArgs, sub: &[Dependency], ui: &ui::Ui) -> Resu
         ),
     );
 
-    // 4. Write the Markdown report, then delete the cloned source.
-    let report = render_report(&args.package, sub, &resolutions, &analyzed, truncated);
-    let path = report_path(&args.package);
-    std::fs::write(&path, report)?;
+    // 4. Write the report, then delete the cloned source.
     let _ = std::fs::remove_dir_all(&work); // sources were transient
+    let (report, ext) = if args.json {
+        let json = report_json(&args.package, sub, &resolutions, &analyzed, truncated);
+        (serde_json::to_string_pretty(&json)?, "json")
+    } else {
+        (
+            render_report(&args.package, sub, &resolutions, &analyzed, truncated),
+            "md",
+        )
+    };
+    match args.output.as_deref() {
+        Some(p) if p.as_os_str() == "-" => crate::cli::OutputTarget::Stdout.write(&report)?,
+        Some(p) => write_report(p, &report)?,
+        None => write_report(&report_path(&args.package, ext), &report)?,
+    }
+    Ok(())
+}
 
-    println!(
+fn write_report(path: &Path, report: &str) -> Result<()> {
+    std::fs::write(path, report)?;
+    // stderr: the report is the output, this line is just where it went.
+    eprintln!(
         "\n{} deep report written to {}",
         "✓".green(),
         path.display().to_string().bold()
@@ -209,12 +250,14 @@ fn audit_clone(
 ) -> RepoAudit {
     // Rewrite finding locations relative to the clone (the absolute temp path is
     // meaningless once the workspace is deleted).
-    let prefix = format!("{}/", dir.display());
+    // One separator on both sides, or nothing is stripped on Windows.
+    let prefix = format!("{}/", dir.display()).replace('\\', "/");
     let findings: Vec<crate::model::Finding> = analyze::scan_source_tree(dir)
         .into_iter()
         .map(|mut f| {
             if let Some(loc) = &f.location {
-                f.location = Some(loc.strip_prefix(&prefix).unwrap_or(loc).to_string());
+                let loc = loc.replace('\\', "/");
+                f.location = Some(loc.strip_prefix(&prefix).unwrap_or(&loc).to_string());
             }
             f
         })
@@ -363,6 +406,52 @@ fn render_report(
     md
 }
 
+/// The `--deep --json` report: the same content as the Markdown one, with
+/// every finding (the Markdown caps each repo at 50).
+fn report_json(
+    pkg: &str,
+    sub: &[Dependency],
+    resolutions: &HashMap<DepRef, Resolution>,
+    audits: &[RepoAudit],
+    truncated: usize,
+) -> serde_json::Value {
+    let mut rows: Vec<&Dependency> = sub.iter().collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let reputation: Vec<_> = rows
+        .into_iter()
+        .filter_map(|d| {
+            let r = resolutions.get(&(d.name.clone(), d.version.clone()))?;
+            Some(serde_json::json!({
+                "name": d.name,
+                "version": d.version,
+                "repo": r.repo.as_ref().map(|x| x.slug()),
+                "stars": r.stats.as_ref().map(|s| s.stars),
+                "risk": r.risk,
+                "signals": r.signals,
+            }))
+        })
+        .collect();
+    let repos: Vec<_> = audits
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "package": a.dep,
+                "repo": a.slug,
+                "cloned": a.cloned,
+                "vulns": a.vulns,
+                "findings": a.findings,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "package": pkg,
+        "dependencies": sub.len(),
+        "repos_not_cloned_cap": truncated,
+        "reputation": reputation,
+        "repos": repos,
+    })
+}
+
 fn sev_label(s: Severity) -> &'static str {
     match s {
         Severity::Critical => "CRIT",
@@ -456,8 +545,8 @@ fn workspace(pkg: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn report_path(pkg: &str) -> PathBuf {
-    PathBuf::from(format!("postmortem-inspect-{}.md", sanitize(pkg)))
+fn report_path(pkg: &str, ext: &str) -> PathBuf {
+    PathBuf::from(format!("postmortem-inspect-{}.{ext}", sanitize(pkg)))
 }
 
 fn git_available() -> bool {
@@ -470,7 +559,7 @@ fn git_available() -> bool {
 
 fn git_clone(url: &str, dest: &Path) -> bool {
     Command::new("git")
-        .args(["clone", "--depth", "1", "--quiet", url])
+        .args(["clone", "--depth", "1", "--no-tags", "--quiet", url])
         .arg(dest)
         .status()
         .map(|s| s.success())
@@ -516,6 +605,42 @@ mod tests {
                 .map(|p| (p.to_string(), "1.0".to_string()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn deep_json_keeps_every_finding_and_failed_clones() {
+        let finding = crate::model::Finding {
+            dependency: "a".into(),
+            severity: Severity::Low,
+            category: crate::model::Category::Ioc,
+            detail: "d".into(),
+            location: None,
+            evidence: None,
+            enrich_url: None,
+        };
+        let audits = vec![
+            RepoAudit {
+                dep: "a".into(),
+                slug: "o/a".into(),
+                cloned: true,
+                findings: vec![finding; 60],
+                vulns: 2,
+            },
+            RepoAudit {
+                dep: "b".into(),
+                slug: "o/b".into(),
+                cloned: false,
+                findings: vec![],
+                vulns: 0,
+            },
+        ];
+        let j = report_json("a", &[dep("a", &[])], &HashMap::new(), &audits, 3);
+        assert_eq!(j["package"], "a");
+        assert_eq!(j["repos_not_cloned_cap"], 3);
+        // The Markdown caps at 50 per repo; the JSON must not.
+        assert_eq!(j["repos"][0]["findings"].as_array().unwrap().len(), 60);
+        assert_eq!(j["repos"][0]["vulns"], 2);
+        assert_eq!(j["repos"][1]["cloned"], false);
     }
 
     #[test]

@@ -68,10 +68,11 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
         force_aur: args.force_aur,
         signatures: !args.no_signatures,
         deep: args.deep,
+        skip_integrity: false,
     };
     let mut read = Vec::new();
     let mut unread = Vec::new();
-    for backend in &backends {
+    if let [backend] = backends[..] {
         let loader = gochi::Loader::spinner(
             &format!("gochi reading {backend} packages"),
             ui.animating(),
@@ -82,18 +83,40 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
                 read.push(inv);
             }
             // With one backend asked for, its failure is the command's failure.
-            // With several, one unreadable layer must not abort the others —
-            // but it must not vanish either, or a partial scan reads as a
-            // complete one.
-            Err(e) if backends.len() == 1 => {
+            Err(e) => {
                 loader.finish(gochi::Mood::Bad, "couldn't read packages");
                 return Err(e);
             }
-            Err(e) => {
-                loader.finish(gochi::Mood::Bad, format!("couldn't read {backend}"));
-                unread.push(format!("{backend} could not be read: {e}"));
+        }
+    } else {
+        // Windows: up to eleven layers, each one or more PowerShell spawns of
+        // 300-500 ms that mostly wait — one after another they were most of
+        // the run. They are read on a small pool (enough to overlap the waits
+        // without starving the machine being audited) and collected in
+        // `backends` order, so the merge below sees exactly the serial order.
+        let loader = gochi::Loader::spinner(
+            format!("gochi reading {} layers", backends.len()),
+            ui.animating(),
+        );
+        let results = system::par_map(&backends, 4, |backend| system::inventory(backend, opts));
+        let mut ok = 0;
+        for (backend, res) in backends.iter().zip(results) {
+            match res {
+                Ok(inv) => {
+                    ok += 1;
+                    read.push(inv);
+                }
+                // One unreadable layer must not abort the others — but it must
+                // not vanish either, or a partial scan reads as a complete one.
+                Err(e) => unread.push(format!("{backend} could not be read: {e}")),
             }
         }
+        let mood = if unread.is_empty() {
+            gochi::Mood::Happy
+        } else {
+            gochi::Mood::Bad
+        };
+        loader.finish(mood, format!("read {ok}/{} layers", backends.len()));
     }
     if read.is_empty() {
         anyhow::bail!("none of the detected managers could be read: {}", unread.join("; "));
@@ -102,7 +125,7 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
     // loader that used to carry it only prints on a terminal, so a redirected
     // run or a CI log never saw it.
     if read.len() > 1 {
-        use owo_colors::OwoColorize;
+        use crate::color::Paint;
         for inv in &read {
             eprintln!("  {:>10}  {}", inv.manager.bold(), inv.summary.dimmed());
         }
@@ -119,7 +142,7 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
     // DB, …) as a gochi alert followed by one bullet per caveat, so a system with
     // many caveats stays readable instead of collapsing into one run-on line.
     if !inv.notes.is_empty() {
-        use owo_colors::OwoColorize;
+        use crate::color::Paint;
         let header = format!(
             "{} trust caveat(s) — review before trusting this inventory",
             inv.notes.len()
@@ -157,6 +180,7 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
     if args.online {
         gochi::greet(ui.animating());
         let mut settings = settings::Settings::load_or_warn();
+        settings.tree.low_stars &= !args.no_low_stars;
         let github = settings.resolve_github_token()?;
         if github.is_none() {
             eprintln!(
@@ -193,7 +217,9 @@ pub(crate) fn run_system(args: cli::SystemArgs) -> Result<()> {
     if args.json || args.webhook.is_some() {
         let out = serde_json::to_string_pretty(&forest)?;
         if args.json {
-            println!("{out}");
+            // Stdout unless --output says otherwise: scripts already pipe it.
+            let path = args.output.as_deref().unwrap_or(std::path::Path::new("-"));
+            cli::OutputTarget::resolve_named(Some(path), "system", "json").write(&out)?;
         }
         crate::webhook::deliver_opt(args.webhook.as_deref(), &out)?;
     } else {
@@ -255,7 +281,7 @@ fn run_system_gate(args: &cli::SystemArgs, forest: &tree::Tree) {
         std::process::exit(2);
     }
 
-    let today = chrono::Local::now().date_naive();
+    let today = jiff::ZonedDateTime::now().date();
     let outcome = gate::evaluate(&policy, forest, today, None);
     gate::report(&outcome, &policy);
     std::process::exit(if outcome.tripped() { 1 } else { 0 });

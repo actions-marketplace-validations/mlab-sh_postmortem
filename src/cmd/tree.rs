@@ -57,11 +57,12 @@ mod osv_release {
 }
 
 pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
-    let started = chrono::Utc::now();
-    let machine = args.json || args.sarif || args.html || args.gitlab;
+    let started = jiff::Timestamp::now();
+    let machine =
+        args.json || args.sarif || args.html || args.gitlab || args.webhook.is_some();
     if args.paths.len() > 1 && machine && !args.allow_multiple {
         anyhow::bail!(
-            "machine formats (--json/--sarif/--html/--gitlab) support a single target; got {}. \
+            "machine formats (--json/--sarif/--html/--gitlab/--webhook) support a single target; got {}. \
              Pass --allow-multiple to emit them all — note the shape changes: \
              --json becomes an array of trees, --sarif one runs[] entry per target, \
              and --html one page per target concatenated.",
@@ -84,6 +85,7 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
 
     // Online resolution shares one resolver (and its cache/token) across paths.
     let mut settings = settings::Settings::load_or_warn();
+    settings.tree.low_stars &= !args.no_low_stars;
     let resolver = if args.online {
         gochi::greet(ui.animating()); // gochi says hi before the token prompt
         let github = settings.resolve_github_token()?;
@@ -126,7 +128,7 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
     } else {
         None
     };
-    let today = chrono::Local::now().date_naive();
+    let today = jiff::ZonedDateTime::now().date();
     let mut any_detected = false;
     let mut gate_tripped = false;
     let mut gate_misconfig = false;
@@ -254,8 +256,28 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
                 tree::score(&mut forest);
             }
         }
-        if let Some(resolver) = &resolver {
-            let resolutions = resolver.resolve_all(&deps, &ui);
+        // The advisory lookups read only the lockfiles, never the resolution, so
+        // they run alongside it instead of after it — each is a server-side
+        // resolve of its own, seconds apiece. Not for the maintainer graph,
+        // which never shows them (and the anonymous quota is 8/h).
+        let (resolutions, vulns) = std::thread::scope(|s| {
+            let vulns = vuln_ctx
+                .as_ref()
+                .filter(|_| !(resolver.is_some() && args.human))
+                .map(|ctx| s.spawn(|| scan_lockfiles(&detected, ctx)));
+            let resolutions = resolver.as_ref().map(|r| r.resolve_all(&deps, &ui));
+            // The spinner starts once the resolve's own progress line is done,
+            // for whatever of the scans is still outstanding.
+            let vulns = vulns.map(|h| {
+                let loader = gochi::Loader::spinner(
+                    "gochi querying vuln.mlab.sh for advisories",
+                    ui.animating(),
+                );
+                (h.join().expect("vuln scan thread"), loader)
+            });
+            (resolutions, vulns)
+        });
+        if let Some(resolutions) = resolutions {
             resolve::apply_licenses(&mut deps, &resolutions);
 
             // The maintainer graph replaces the tree view rather than adding to
@@ -285,24 +307,15 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
             tree::score(&mut forest);
         }
 
-        if let Some((agent, cache, token, scan_url)) = &vuln_ctx {
-            let loader = gochi::Loader::spinner(
-                "gochi querying vuln.mlab.sh for advisories",
-                ui.animating(),
-            );
-            for d in &detected {
-                loader.step(format!("gochi checking {} advisories", d.name()));
-                match mlab_target(d) {
-                    Some((lock, fmt)) => {
-                        match vuln::scan(agent, cache, token.as_deref(), lock, fmt, scan_url) {
-                            Ok(mut v) => forest.vulnerabilities.append(&mut v),
-                            Err(e) => forest.diagnostics.push(model::Diagnostic {
-                                ecosystem: d.name().into(),
-                                kind: "vuln_scan_failed".into(),
-                                message: format!("vuln scan failed: {e:#}"),
-                            }),
-                        }
-                    }
+        if let Some((results, loader)) = vulns {
+            for (d, result) in detected.iter().zip(results) {
+                match result {
+                    Some(Ok(v)) => vuln::merge(&mut forest.vulnerabilities, v),
+                    Some(Err(e)) => forest.diagnostics.push(model::Diagnostic {
+                        ecosystem: d.name().into(),
+                        kind: "vuln_scan_failed".into(),
+                        message: format!("vuln scan failed: {e:#}"),
+                    }),
                     None => forest.diagnostics.push(model::Diagnostic {
                         ecosystem: d.name().into(),
                         kind: "vuln_unsupported".into(),
@@ -400,7 +413,10 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
             "tree",
             &out,
         )?;
-        } else if args.html {
+        }
+        // The webhook only ever carries the JSON: a file asked for next to it
+        // is still written.
+        if args.html {
             // One document per target: HTML has no multi-run container the way
             // SARIF does, so several targets are concatenated as separate pages.
             let out = machine_trees
@@ -418,18 +434,12 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
             );
             let out = report::gitlab::render_tree(
                 &machine_trees[0],
-                &started.to_rfc3339(),
-                &chrono::Utc::now().to_rfc3339(),
+                &report::gitlab::time(started),
+                &report::gitlab::time(jiff::Timestamp::now()),
                 Some(&plan),
             )?;
-            cli::OutputTarget::emit(
-            args.json,
-            args.webhook.as_deref(),
-            args.output.as_deref(),
-            "tree",
-            &out,
-        )?;
-        } else {
+            cli::OutputTarget::resolve_named(args.output.as_deref(), "tree", "json").write(&out)?;
+        } else if args.sarif {
             let out = match args.allow_multiple {
                 true => report::sarif::render_trees(&machine_trees)?,
                 false => report::sarif::render_tree(&machine_trees[0])?,
@@ -452,6 +462,20 @@ pub(crate) fn run_tree(args: cli::TreeArgs) -> Result<()> {
 /// Render the image's layer stack, and attribute its packages to the build step
 /// that introduced them.
 ///
+/// Every detected lockfile's advisory scan, run concurrently, in `detected`'s
+/// order: `None` where mlab reads no lockfile of that format.
+fn scan_lockfiles(
+    detected: &[detect::Detected],
+    (agent, cache, token, scan_url): &(settings::Agents, cache::Cache, Option<String>, String),
+) -> Vec<Option<Result<Vec<vuln::VulnPackage>>>> {
+    let targets: Vec<_> = detected.iter().filter_map(mlab_target).collect();
+    let mut scans = vuln::scan_many(agent, cache, token.as_deref(), &targets, scan_url).into_iter();
+    detected
+        .iter()
+        .map(|d| mlab_target(d).and_then(|_| scans.next()))
+        .collect()
+}
+
 /// The point of the table is the last column. "This image contains a vulnerable
 /// openssl" sends you looking; "openssl entered at `RUN apt-get install -y
 /// curl`" tells you which line to change.
@@ -460,7 +484,7 @@ fn render_layers(
     files: &std::collections::HashMap<String, Vec<String>>,
     forest: &tree::Tree,
 ) {
-    use owo_colors::OwoColorize;
+    use crate::color::Paint;
 
     if img.layers.is_empty() {
         return;

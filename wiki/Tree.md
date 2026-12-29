@@ -45,6 +45,17 @@ postmortem tree . --online --languages  # + repo language / breakdown
 Scans the lockfile against the mlab SBOM API (`vuln.mlab.sh`, OSV/GHSA/CVE) and
 lists advisories per package, worst-severity first. Independent of `--online`.
 
+Every advisory lookup goes through vuln.mlab.sh. Lockfiles it reads are uploaded
+as is (npm, yarn, pnpm, Cargo, poetry, uv, Pipfile, requirements, composer,
+Gemfile, go.sum, pom.xml, gradle.lockfile, packages.lock.json, pubspec.lock, mix.lock); the rest are
+parsed locally and sent as OSV coordinates (`go.mod` without `go.sum`, a
+`.csproj` alone, SwiftPM's `Package.resolved`, `build.sbt` and `project.clj` as
+`Maven`, Haskell as `Hackage`, `renv.lock` as `CRAN` / `Bioconductor`,
+`Manifest.toml` as `Julia`, the npm / PyPI packages of `bun.lock`, `deno.lock`
+and conda files, Conan as `ConanCenter` - nearly
+empty in OSV). CocoaPods, vcpkg and Perl have no OSV ecosystem (nor do JSR and conda packages): they are reported as
+unassessed.
+
 ```bash
 postmortem tree . --vulns
 postmortem tree . --online --vulns      # reputation + CVEs together
@@ -61,7 +72,7 @@ postmortem tree . --online --vulns      # reputation + CVEs together
 | `--vulns` | Query known vulnerabilities via `vuln.mlab.sh` (network). |
 | `--json` / `--sarif` / `--html` | Emit the resolved forest as JSON, SARIF for Code Scanning, or a self-contained HTML report. One target only, unless `--allow-multiple`. |
 | `--allow-multiple` | Allow `--json`/`--sarif` with several targets - **the output shape changes**, see [Several targets](#several-targets). |
-| `-o, --output <FILE>` | Output file (`-` = stdout). |
+| `-o, --output <FILE>` | Output file (`-` = stdout). Defaults to stdout when it is redirected, and to a dated file on a terminal. |
 | `--omit <dev\|optional>` | Drop a dependency set. Repeatable. A package reachable from production is always kept — see [Dependency scopes](Dependency-Scopes). |
 | `--no-progress` | Disable the animated progress UI. |
 | **Gate flags** | `--max-risk` `--max-dep` `--max-high` `--max-sus` `--max-vulns` `--fail-on-vuln` `--allow` `--baseline` `--config` - see [CI gate](CI-Gate). |
@@ -198,7 +209,7 @@ postmortem tree . --online --vulns --html -o report.html
 | Section | Contents |
 | --- | --- |
 | Summary cards | dependencies, direct / transitive, max depth, worst risk, high-risk count, vulns |
-| Graph diagnostics | present only when the graph is incomplete |
+| Diagnostics | present only when the graph is incomplete |
 | Flagged packages | severity, package, source repo (+ stars), `risk`, `dep`, the signals raised |
 | Vulnerabilities | severity, package, advisory id, summary |
 | Full forest | the whole tree, collapsed by default |
